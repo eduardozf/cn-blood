@@ -1,5 +1,7 @@
 # cn for Blood
 
+[![CI](https://github.com/eduardozf/cn-blood/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/eduardozf/cn-blood/actions/workflows/ci.yml)
+
 Joins and merges Tailwind CSS v4 classes, written entirely in [Blood](https://github.com/anomalyco/blood).
 Gives the same results as `clsx` + `tailwind-merge` 3.7.3 with the default rules.
 
@@ -20,7 +22,22 @@ pool.merge_lines(text)            // one class list per line, ending with a line
 for i in 0..pool.count() { write(pool.piece(i)) }
 ```
 
-Command line: `cn < lists.txt`, or `cn --learn known.txt < lists.txt`.
+## Try the CLI
+
+Download [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) for your platform.
+Extract the archive and add the directory containing `blood` to your `PATH`.
+
+```sh
+git clone https://github.com/eduardozf/cn-blood.git
+cd cn-blood
+mkdir -p out
+blood build cn.main -o out/cn
+printf 'px-2 py-1 px-4\n' | out/cn
+# py-1 px-4
+```
+
+Each line is a separate class list. Run `out/cn < lists.txt` to merge a file, or
+`out/cn --learn known.txt < lists.txt` to preload common classes.
 
 ## Speed
 
@@ -51,11 +68,15 @@ results and `Merger` does not:
 A `Merger` takes about 4 MB: it remembers up to 65,536 classes. One call per list is about 5 ns quicker
 in a program that does not use `Pool`.
 
-## Work on it
+## Contributing
+
+Follow the CLI setup above, then run `blood test` from the repository root. For a merge bug,
+include the input, expected output and actual output in the issue. Add a regression test in
+`src/cn_tests.blood` with your fix.
+
+To measure performance locally, run the optional benchmarks.
 
 ```sh
-blood test
-blood build cn.main -o out/cn
 node bench/run.mjs                               # compare with cn and tailwind-merge
 blood build cn.first.main -o out/first --opt 3   # first call, and compile-time lists
 ```
