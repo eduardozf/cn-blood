@@ -2,25 +2,36 @@
 
 [![CI](https://github.com/eduardozf/cn-blood/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/eduardozf/cn-blood/actions/workflows/ci.yml)
 
-Joins and merges Tailwind CSS v4 classes, written entirely in [Blood](https://github.com/anomalyco/blood).
-Gives the same results as `clsx` + `tailwind-merge` 3.7.3 with the default rules.
+Your button looks great. Then someone puts it in a toolbar.
+
+It needs a little less padding on the sides. Do you add a `compact` prop, copy the
+button styles, or let the caller pass `px-2`?
 
 ```blood
-// Known while compiling: merged by the compiler, free at run time.
-const BUTTON: str = cn.merge("px-2 py-1 px-4")            // "py-1 px-4"
+const BUTTON: str = "rounded px-4 py-2 hover:bg-blue-600"
 
-// Known at run time.
-let classes = cn.cn([BUTTON, if active { "px-2" } else { "" }])
+const TOOLBAR_BUTTON: str = cn.cn([BUTTON, "px-2"])
+// "rounded py-2 hover:bg-blue-600 px-2"
 ```
 
-For many lists, keep a `Merger` (one per thread), or a `Pool` for all cores:
+**`cn` merges Tailwind CSS v4 classes in [Blood](https://github.com/anomalyco/blood).**
+The caller gets the last word on horizontal padding. The button keeps its vertical
+padding, rounded corners, and hover color.
+
+## Why not just join the strings?
+
+Putting `px-2` last in the HTML doesn’t guarantee it wins in the stylesheet.
+And sometimes you actually need both classes.
 
 ```blood
-let pool = cn.Pool.new()          // needs std.tasks.Tasks
-pool.learn(project_classes)       // optional, once at start-up
-pool.merge_lines(text)            // one class list per line, ending with a line break
-for i in 0..pool.count() { write(pool.piece(i)) }
+cn.merge("p-4 px-2")  // "p-4 px-2"  Keep p-4 for the top and bottom.
+cn.merge("px-2 p-4")  // "p-4"       Now p-4 covers all four sides.
 ```
+
+If you’ve used `clsx` and `tailwind-merge` in JavaScript, you know the drill.
+Blood adds a neat trick. Since `TOOLBAR_BUTTON` is a constant, the compiler
+merges the classes before the program runs. Even if you render a thousand
+toolbars, you never pay for that merge at runtime.
 
 ## Try the CLI
 
@@ -39,34 +50,71 @@ printf 'px-2 py-1 px-4\n' | out/cn
 Each line is a separate class list. Run `out/cn < lists.txt` to merge a file, or
 `out/cn --learn known.txt < lists.txt` to preload common classes.
 
-## Speed
+## From one button to a whole project
 
-`node bench/run.mjs` compares this library with JavaScript's `cn` 0.5.2 on 123,712 real class lists, and
-its output with tailwind-merge. It needs Node 22+, npm, tar and Blood 0.0.22, downloads the lists and
-packages, and takes about 30 seconds. On an M4 Pro (8 fast and 4 efficient cores), in ns per list:
+Use `cn.merge` for a single string. Use `cn.cn` for a list of strings. It skips
+empty entries, so you can put conditions next to the classes they control.
 
-| New lists | `cn` | Blood | |
+```blood
+let classes = cn.cn([BUTTON, if compact { "px-2" } else { "" }])
+```
+
+For a render loop, reuse a `Merger` per thread. It remembers how to classify up
+to 65,536 individual classes and takes about 4 MB. For a file of class lists,
+a `Pool` splits the work across cores and returns the pieces in input order.
+
+```blood
+let pool = cn.Pool.new()          // needs std.tasks.Tasks
+pool.learn(project_classes)       // optional, once at start-up
+pool.merge_lines(text)            // one class list per line, ending with a line break
+for i in 0..pool.count() { std.sys.Stdio.write_out(pool.piece(i))? }
+```
+
+## Benchmarks
+
+On 123,712 real class lists, Blood took **76 ns per new list** on one thread,
+compared with **716 ns** for JavaScript’s [`cn`](https://github.com/shadcn-ui/cn) 0.5.2.
+When the same lists come up again, JavaScript’s whole-list cache wins.
+
+Results below are in nanoseconds per list on an M4 Pro (8 performance and 4 efficiency cores).
+
+| New lists | JS `cn` | Blood | Blood vs. JS |
 |---|---|---|---|
 | 1 thread, one call per list | 716 | 76 | 9.5x faster |
 | 1 thread, many lists per call | 716 | 55 | 13x faster |
 | 12 threads against 12 | 116 | 7.6 | 15x faster |
 | 12 threads against `cn`'s 1 | 716 | 7.6 | 95x faster |
 
-Both warm up on one half of the lists, then merge the other half once, in a fresh process each time:
-the median of 5 runs on each of 5 random halves. On lists from repositories the warm-up has not seen,
+Each run starts a fresh process, warms up on half the lists, then merges the other half once.
+The table reports medians across five runs for each of five random splits. On lists from repositories the warm-up has not seen,
 the four rows are 9.6x, 13x, 14x and 85x.
 
-For lists that repeat, as when a component renders again, `cn` is faster, because it caches whole
-results and `Merger` does not:
+Here’s what happens when a component renders repeatedly with the same sets of classes.
 
-| Repeated lists, 1 thread | `cn` | Blood | |
+| Distinct lists on repeat, 1 thread | JS `cn` | Blood | Blood vs. JS |
 |---|---|---|---|
 | 1 | 27.2 | 47.4 | 1.7x slower |
 | 1,000 | 6.6 | 42.7 | 6.4x slower |
 | 20,000 | 20.3 | 53.8 | 2.6x slower |
 
-A `Merger` takes about 4 MB: it remembers up to 65,536 classes. One call per list is about 5 ns quicker
-in a program that does not use `Pool`.
+In a program that leaves out `Pool`, a single call per list takes about 5 ns less.
+
+To reproduce the comparison, run `node bench/run.mjs` with Node 22+, npm, tar and
+Blood 0.0.22. It downloads the lists and packages, checks the output against
+`tailwind-merge` 3.7.3 and runs the benchmarks in about 30 seconds.
+
+## Compatibility and limits
+
+The test suite checks 8,000 class lists against the default rules of
+`tailwind-merge` 3.7.3, individually, in batches and with preloaded classes.
+
+- Blood 0.0.22 is pre-alpha, so the compiler version is pinned.
+- The library targets native Blood programs. The benchmarks exclude the cost of copying strings
+  between JavaScript and WebAssembly.
+- Custom rules work through `cn.compile` and `Merger.merge_with`. `Pool` and `merge` use the
+  default ones. Groups that can override each other must fit in one 64-bit word.
+- Variants are compared separately from the class. tailwind-merge joins them without a separator,
+  so an invalid class such as `scroll-:p-1` can clash with `scroll-p-1` there but not here.
 
 ## Contributing
 
@@ -88,16 +136,6 @@ blood build cn.first.main -o out/first --opt 3   # first call, and compile-time 
 | `src/checks.blood` | Value checks such as `<num>` and `<arb:len>` |
 | `src/merge.blood` | The engine and the public API |
 | `testdata/cases.tsv` | 8,000 inputs with tailwind-merge's results |
-
-## Limits
-
-- Blood 0.0.22 is pre-alpha, so the compiler version is pinned.
-- It runs in Blood programs. It is not a JavaScript package, and calling it from JavaScript through
-  WebAssembly would lose the speed: copying the strings costs more than JavaScript's `cn`.
-- Custom rules work through `cn.compile` and `Merger.merge_with`; `Pool` and `merge` use the
-  default ones. Groups that can override each other must fit in one 64-bit word.
-- Variants are compared separately from the class. tailwind-merge joins them without a separator,
-  so an invalid class such as `scroll-:p-1` can clash with `scroll-p-1` there but not here.
 
 ## Credits
 
