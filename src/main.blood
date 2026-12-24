@@ -1,0 +1,17 @@
+// Command line: merges each line of standard input with the default Tailwind CSS rules.
+// `cn --learn FILE` first teaches the pool the classes in FILE, which is faster for large inputs.
+namespace cn
+
+pub fn cn.main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Stdio.read_all_bytes(1u64 << 32)?
+    let src: [u8] = data.view_of()
+    if !src.is_empty() && src[src.len() - 1] != '\n' { data.push_byte('\n') }
+    provide { std.tasks.PoolTasks } {
+        let pool = cn.Pool.new()
+        if std.sys.Env.arg(0) is .Some(flag) {
+            if flag == "--learn" { pool.learn(std.sys.Fs.read(std.sys.Env.arg(1) ?? "")?) }
+        }
+        pool.merge_lines(data.view_of())
+        for i in 0..pool.count() { std.sys.Stdio.write_out(pool.piece(i))? }
+    }
+}

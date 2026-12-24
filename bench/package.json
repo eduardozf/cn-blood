@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "cn": "0.5.2",
+    "tailwind-merge": "3.7.3"
+  }
+}

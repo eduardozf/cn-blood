@@ -1,0 +1,223 @@
+// Compiles rules.blood into flat lookup tables. `cn.TABLES` is a constant, so all of this runs
+// inside the compiler: a program that uses `cn` starts with the finished tables in its binary.
+namespace cn
+
+/// Words per variant context. Groups that can override each other, directly or through others,
+/// always share one 64-bit word, so a conflict check touches a single word.
+pub const cn.WORDS: u64 = 8
+pub const cn.MAX_GROUPS: u64 = 511
+pub const cn.NO_GROUP: u16 = 65535
+const cn.SLOTS: u64 = 4096
+const cn.MAX_NODES: u64 = 1536
+
+/// One trie edge: parent node + a pattern segment of at most 16 bytes -> child node.
+@derive(Copy)
+pub struct cn.Edge { lo: u64, hi: u64, parent: u32, child: u32 }
+
+pub struct cn.Tables {
+    edges: [cn.Edge; 4096]
+    /// Group that ends exactly at a node, or NO_GROUP.
+    node_group: [u16; 1536]
+    /// checks[check_from[i]..check_from[i + 1]], i = node * KINDS + kind, are the node's value
+    /// checks that a value of that kind (see `cn.kind`) can pass, in rule order.
+    check_from: [u16; 10753]
+    /// certain << 15 | check id << 9 | group. A certain check always passes and ends its list.
+    checks: [u16; 6144]
+    /// Where group g lives: word << 6 | bit.
+    place: [u16; 512]
+    /// Bits of g itself and every group it overrides, all in g's word. The second table is for
+    /// `text-sm/6` forms.
+    overrides: [u64; 512]
+    overrides_postfix: [u64; 512]
+    /// Group whose `/name` suffix selects a different group (container-type).
+    postfix_group: u16
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn cn.edge_slot(parent: u64, lo: u64, hi: u64) -> u64 {
+    ((lo ^ (hi << 5) ^ (hi >> 41) ^ (parent << 44) ^ (parent * 0x9E3779B1)) * 0xD6E8FEB86659FD93) >> 52
+}
+
+/// Up to 8 bytes of `b[at..end]`, little endian, zero filled. Reads past `end` only inside `b`.
+@inline(always)
+pub fn cn.load8(b: [u8], at: u64, end: u64) -> u64 {
+    if at >= end { return 0 }
+    let want = end - at
+    let raw: u64 = if at + 8 <= b.len() {
+        std.bytes.load_u64_le(b, at)
+    } else if b.len() >= 8 {
+        std.bytes.load_u64_le(b, b.len() - 8) >> ((at + 8 - b.len()) * 8)
+    } else {
+        let acc: u64 = 0
+        for i in 0..want { acc = acc | (b[at + i].to_u64() << (i * 8)) }
+        acc
+    }
+    if want >= 8 { raw } else { raw & ((1u64 << (want * 8)) - 1) }
+}
+
+/// Child of `parent` along the segment whose bytes are `lo`, `hi` (see load8), or 0.
+@inline(always)
+fn cn.child(t: cn.Tables, parent: u64, lo: u64, hi: u64) -> u64 {
+    let i = cn.edge_slot(parent, lo, hi)
+    loop {
+        let e = t.edges[i]
+        let child = e.child.to_u64()
+        if child == 0 || ((e.lo ^ lo) | (e.hi ^ hi) | (e.parent.to_u64() ^ parent)) == 0 { return child }
+        i = (i + 1) % cn.SLOTS
+    }
+}
+
+fn cn.check_id(name: str) -> u16 {
+    for i in 0..cn.CHECK_NAMES.len() {
+        if cn.CHECK_NAMES[i] == name { return i.to_u16() }
+    }
+    assert "unknown check in rules" == name
+    0
+}
+
+fn cn.name_index(names: Vec<str>, name: str) -> u64 {
+    for i in 0..names.len() {
+        if names[i] == name { return i }
+    }
+    assert "unknown group in rules" == name
+    0
+}
+
+/// (group, overridden group) for each line `group other...`.
+fn cn.read_pairs(names: Vec<str>, text: str) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let words = line.split(" ")
+        let g = cn.name_index(names, words[0])
+        for w in 1..words.len() { pairs.push((g, cn.name_index(names, words[w]))) }
+    }
+    pairs
+}
+
+/// Packs each connected island of the conflict graph into one word, largest islands first.
+fn cn.place_groups(mut t: cn.Tables, count: u64, a: Vec<(u64, u64)>, b: Vec<(u64, u64)>) {
+    let island: Vec<u64> = [g for g in 0..count]
+    let changed = true
+    while changed {
+        changed = false
+        for list in [0u64, 1] {
+            for k in 0..(if list == 0 { a.len() } else { b.len() }) {
+                let p = if list == 0 { a[k] } else { b[k] }
+                let low = std.num.min(island[p.0], island[p.1])
+                if island[p.0] != low || island[p.1] != low { changed = true }
+                island[p.0] = low
+                island[p.1] = low
+            }
+        }
+    }
+    let size: Vec<u64> = [0u64 for _ in 0..count]
+    for g in 0..count { size[island[g]] = size[island[g]] + 1 }
+    // The last bit of the last word stays empty: cn.FREE lives there.
+    let used: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 1]
+    for want in 0..64u64 {
+        for i in 0..count {
+            if size[i] != 64 - want { continue }
+            let w: u64 = 0
+            while w < cn.WORDS && used[w] + size[i] > 64 { w = w + 1 }
+            assert w < cn.WORDS
+            let bit = if w == 7 { used[w] - 1 } else { used[w] }
+            for g in 0..count {
+                if island[g] == i { t.place[g] = (w * 64 + bit).to_u16(); bit = bit + 1 }
+            }
+            used[w] = used[w] + size[i]
+        }
+    }
+    for i in 0..count { assert size[i] <= 64 }
+}
+
+pub fn cn.compile(groups: str, conflicts: str, conflicts_postfix: str, postfix_group: str) -> cn.Tables {
+    let t = cn.Tables {
+        edges: [cn.Edge { lo: 0, hi: 0, parent: 0, child: 0 }; 4096]
+        node_group: [cn.NO_GROUP; 1536]
+        check_from: [0; 10753]
+        checks: [0; 6144]
+        place: [cn.FREE; 512]
+        overrides: [0; 512]
+        overrides_postfix: [0; 512]
+        postfix_group: cn.NO_GROUP
+    }
+    let names: Vec<str> = []
+    let nodes: u64 = 1
+    // (node, packed check) in rule order; bucketed by node below.
+    let found: Vec<(u64, u16)> = []
+    for line in groups.lines() {
+        if line.is_empty() { continue }
+        let words = line.split(" ")
+        let g = names.len()
+        assert g < cn.MAX_GROUPS
+        names.push(words[0].clone())
+        for w in 1..words.len() {
+            let word = words[w].clone()
+            let b: [u8] = word
+            let node: u64 = 0
+            let at: u64 = 0
+            let checked = false
+            while at <= b.len() {
+                let end = at
+                while end < b.len() && b[end] != '-' { end = end + 1 }
+                if end > at && b[at] == '<' {
+                    found.push((node, (cn.check_id(word[at + 1..end - 1].clone()) << 9) | g.to_u16()))
+                    checked = true
+                } else {
+                    assert end - at <= 16
+                    let lo = cn.load8(b, at, end)
+                    let hi = cn.load8(b, at + 8, end)
+                    let next = cn.child(t, node, lo, hi)
+                    if next == 0 {
+                        next = nodes
+                        nodes = nodes + 1
+                        assert nodes <= cn.MAX_NODES
+                        let slot = cn.edge_slot(node, lo, hi)
+                        while t.edges[slot].child != 0 { slot = (slot + 1) % cn.SLOTS }
+                        t.edges[slot] = cn.Edge { lo, hi, parent: node.to_u32(), child: next.to_u32() }
+                    }
+                    node = next
+                }
+                at = end + 1
+            }
+            if !checked { t.node_group[node] = g.to_u16() }
+        }
+    }
+    let n: u64 = 0
+    for node in 0..nodes {
+        let own: Vec<u16> = [f.1 for f in found if f.0 == node]
+        for kind in 0..cn.KINDS {
+            t.check_from[node * cn.KINDS + kind] = n.to_u16()
+            for c in own {
+                let bit = 1u64 << (c >> 9).to_u64()
+                if cn.CAN_PASS[kind] & bit == 0 { continue }
+                let certain = cn.ALWAYS_PASSES[kind] & bit != 0
+                t.checks[n] = c | (if certain { 1u16 << 15 } else { 0 })
+                n = n + 1
+                if certain { break }
+            }
+        }
+    }
+    for i in nodes * cn.KINDS..10753 { t.check_from[i] = n.to_u16() }
+    let pairs = cn.read_pairs(names, conflicts)
+    let postfix_pairs = cn.read_pairs(names, conflicts_postfix)
+    cn.place_groups(mut t, names.len(), pairs, postfix_pairs)
+    for g in 0..names.len() {
+        t.overrides[g] = 1u64 << (t.place[g] % 64).to_u64()
+        t.overrides_postfix[g] = t.overrides[g]
+    }
+    for p in pairs {
+        let bit = 1u64 << (t.place[p.1] % 64).to_u64()
+        t.overrides[p.0] = t.overrides[p.0] | bit
+        t.overrides_postfix[p.0] = t.overrides_postfix[p.0] | bit
+    }
+    for p in postfix_pairs {
+        t.overrides_postfix[p.0] = t.overrides_postfix[p.0] | (1u64 << (t.place[p.1] % 64).to_u64())
+    }
+    t.postfix_group = cn.name_index(names, postfix_group).to_u16()
+    t
+}
+
+pub const cn.TABLES: cn.Tables = cn.compile(cn.GROUPS, cn.CONFLICTS, "font-size leading", "container-type")

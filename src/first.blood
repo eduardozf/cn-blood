@@ -1,0 +1,23 @@
+// Benchmark: `first` prints the time of the first merge in a new process, then the cost of using
+// a class list that was merged by the compiler.
+namespace cn.first
+
+const LINE: str = "inline-flex items-center rounded-md px-4 py-2 text-sm font-medium bg-blue-500 text-white hover:bg-blue-600 px-2"
+const MERGED: str = cn.merge(LINE)
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = LINE.clone()
+    let t = std.perf.now_ns()
+    let first = cn.merge(line)
+    let first_ns = std.perf.now_ns() - t
+    assert first == MERGED
+    let n: u64 = 200000000
+    let sum: u64 = 0
+    let t = std.perf.now_ns()
+    for i in 0..n { sum = sum + (MERGED.len() ^ i).black_box() }
+    let used = std.perf.now_ns() - t
+    let t = std.perf.now_ns()
+    for i in 0..n { sum = sum + (i ^ 7).black_box() }
+    let empty = std.perf.now_ns() - t
+    std.sys.Stdio.write_out("${first_ns} ${used.to_f64() / n.to_f64()} ${empty.to_f64() / n.to_f64()} ${sum % 2}\n")?
+}

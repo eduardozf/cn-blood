@@ -1,0 +1,356 @@
+// Value checks: Blood ports of tailwind-merge's validators, written as byte scanners.
+namespace cn
+
+/// Index = check id. rules.blood refers to these names inside `<...>`.
+pub const cn.CHECK_NAMES: [str; 27] = [
+    "frac", "num", "int", "pct", "tshirt", "any", "nonarb", "cq", "arb", "var",
+    "arb:len", "arb:weight", "arb:family", "arb:pos", "arb:size", "arb:image", "arb:shadow", "arb:mask", "arb:num",
+    "var:len", "var:weight", "var:family", "var:pos", "var:size", "var:image", "var:shadow", "var:mask",
+]
+
+@inline(always)
+fn cn.digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline(always)
+fn cn.word(c: u8) -> bool {
+    cn.digit(c) || c == '_' || (c | 32) >= 'a' && (c | 32) <= 'z'
+}
+
+fn cn.at(v: [u8], i: u64, s: [u8]) -> bool {
+    i + s.len() <= v.len() && std.bytes.eq(v[i..i + s.len()], s)
+}
+
+/// `at`, ignoring ASCII case. `s` must be lowercase.
+fn cn.at_ci(v: [u8], i: u64, s: [u8]) -> bool {
+    if i + s.len() > v.len() { return false }
+    for k in 0..s.len() {
+        let c = v[i + k]
+        let l = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if l != s[k] { return false }
+    }
+    true
+}
+
+fn cn.digits(v: [u8], from: u64) -> u64 {
+    let i = from
+    while i < v.len() && cn.digit(v[i]) { i = i + 1 }
+    i
+}
+
+/// End of `\d+(\.\d+)?` at `from`, or `from` when there is no match.
+fn cn.decimal(v: [u8], from: u64) -> u64 {
+    let a = cn.digits(v, from)
+    if a == from || a >= v.len() || v[a] != '.' { return a }
+    let b = cn.digits(v, a + 1)
+    if b == a + 1 { a } else { b }
+}
+
+fn cn.is_frac(v: [u8]) -> bool {
+    let a = cn.decimal(v, 0)
+    if a == 0 || a >= v.len() || v[a] != '/' { return false }
+    let b = cn.decimal(v, a + 1)
+    b > a + 1 && b == v.len()
+}
+
+/// JavaScript's `!Number.isNaN(Number(v))` for non-empty text without white space.
+fn cn.is_num(v: [u8]) -> bool {
+    let n = v.len()
+    if n == 0 { return false }
+    if n > 2 && v[0] == '0' {
+        let k = v[1] | 32
+        if k == 'x' || k == 'o' || k == 'b' {
+            for i in 2..n {
+                let c = v[i]
+                let l = c | 32
+                let ok = if k == 'x' { cn.digit(c) || l >= 'a' && l <= 'f' } else if k == 'o' { c >= '0' && c <= '7' } else { c == '0' || c == '1' }
+                if !ok { return false }
+            }
+            return true
+        }
+    }
+    let i: u64 = if v[0] == '+' || v[0] == '-' { 1 } else { 0 }
+    if cn.at(v, i, b"Infinity") { return i + 8 == n }
+    let a = cn.digits(v, i)
+    let count = a - i
+    if a < n && v[a] == '.' {
+        let b = cn.digits(v, a + 1)
+        count = count + (b - a - 1)
+        a = b
+    }
+    if count == 0 { return false }
+    if a < n && (v[a] | 32) == 'e' {
+        a = a + 1
+        if a < n && (v[a] == '+' || v[a] == '-') { a = a + 1 }
+        let b = cn.digits(v, a)
+        return b > a && b == n
+    }
+    a == n
+}
+
+fn cn.is_int(v: [u8]) -> bool {
+    if v.len() > 0 && cn.digits(v, 0) == v.len() { return true }
+    if !cn.is_num(v) { return false }
+    let plain = true
+    for c in v {
+        if c == 'y' { return false } // Infinity
+        if c == '.' || (c | 32) == 'e' { plain = false }
+    }
+    if plain || v.len() > 1 && (v[1] | 32) == 'x' { return true }
+    let x = cn.loose_f64(v)
+    x - x == 0.0 && x.floor() == x
+}
+
+/// `5.` and `.5` forms that strict parsers refuse.
+fn cn.loose_f64(v: [u8]) -> f64 {
+    let s = std.bytes.Bytes.new()
+    for i in 0..v.len() {
+        if v[i] == '+' && i == 0 { continue }
+        if v[i] == '.' && (i == 0 || !cn.digit(v[i - 1])) { s.push_byte('0') }
+        s.push_byte(v[i])
+        if v[i] == '.' && (i + 1 == v.len() || !cn.digit(v[i + 1])) { s.push_byte('0') }
+    }
+    std.num.parse_f64(s.to_str() ?? "") ?? 0.5
+}
+
+fn cn.is_tshirt(v: [u8]) -> bool {
+    let a = cn.decimal(v, 0)
+    if a + 2 != v.len() { return false }
+    let x = v[a]
+    let y = v[a + 1]
+    y == 's' && x == 'x' || y == 'm' && x == 's' || y == 'd' && x == 'm' || (x == 'l' && y == 'g') || (x == 'x' && y == 'l')
+}
+
+fn cn.is_container(v: [u8]) -> bool {
+    if !cn.at(v, 0, b"@container") { return false }
+    cn.at(v, 10, b"/") && v.len() > 11 || cn.at(v, 10, b"-size/") && v.len() > 16 || cn.at(v, 10, b"-normal/") && v.len() > 18
+}
+
+/// Start of the content inside `[label:content]`, or 1 when there is no label. The caller has
+/// already checked the outer brackets and that the content is not empty.
+pub fn cn.content(v: [u8]) -> u64 {
+    if !cn.word(v[1]) { return 1 }
+    let i: u64 = 2
+    while i < v.len() && (cn.word(v[i]) || v[i] == '-') { i = i + 1 }
+    if i + 2 < v.len() && v[i] == ':' { i + 1 } else { 1 }
+}
+
+/// `name(` at `i`, then at least one byte, then a `)` anywhere later.
+fn cn.call(v: [u8], i: u64) -> bool {
+    if i + 2 >= v.len() { return false }
+    for k in i + 2..v.len() {
+        if v[k] == ')' { return true }
+    }
+    false
+}
+
+/// `v` followed by `h w i b min max`.
+fn cn.viewport(v: [u8], k: u64) -> bool {
+    if k + 1 >= v.len() || v[k] != 'v' { return false }
+    let c = v[k + 1]
+    c == 'h' || c == 'w' || c == 'i' || c == 'b' || cn.at(v, k + 1, b"min") || cn.at(v, k + 1, b"max")
+}
+
+fn cn.unit(v: [u8], i: u64) -> bool {
+    if i >= v.len() { return false }
+    let c = v[i]
+    if c == '%' || c == 'Q' { return true }
+    if i + 1 >= v.len() { return false }
+    let d = v[i + 1]
+    match c {
+        'p' => d == 'x' || d == 't' || d == 'c',
+        'e' => d == 'm' || d == 'x',
+        'r' => cn.at(v, i, b"rem") || cn.at(v, i, b"rlh"),
+        'i' => d == 'n',
+        'm' => d == 'm',
+        'l' => d == 'h' || cn.viewport(v, i + 1),
+        's' | 'd' => cn.viewport(v, i + 1),
+        'v' => cn.viewport(v, i),
+        'c' => d == 'm' || d == 'h' || cn.at(v, i, b"cap") || d == 'q' && i + 2 < v.len()
+            && (v[i + 2] == 'w' || v[i + 2] == 'h' || v[i + 2] == 'i' || v[i + 2] == 'b' || cn.at(v, i + 2, b"min") || cn.at(v, i + 2, b"max")),
+        _ => false,
+    }
+}
+
+fn cn.is_length(v: [u8]) -> bool {
+    if v.len() == 1 && v[0] == '0' { return true }
+    let hit = cn.at(v, 0, b"--spacing(") && cn.call(v, 9)
+    for i in 0..v.len() {
+        if hit { break }
+        let c = v[i]
+        if cn.digit(c) {
+            hit = cn.unit(v, i + 1)
+        } else if c == '(' {
+            hit = cn.named_call(v, i, b"calc") || cn.named_call(v, i, b"min") || cn.named_call(v, i, b"max") || cn.named_call(v, i, b"clamp")
+        }
+    }
+    (hit || cn.is_font_relative(v)) && !cn.is_color_fn(v)
+}
+
+/// `\bname(.+)` where `open` is the index of the `(`.
+fn cn.named_call(v: [u8], open: u64, name: [u8]) -> bool {
+    if open < name.len() { return false }
+    let s = open - name.len()
+    cn.at(v, s, name) && (s == 0 || !cn.word(v[s - 1])) && cn.call(v, open)
+}
+
+fn cn.is_font_relative(v: [u8]) -> bool {
+    if v.len() == 0 { return false }
+    let i: u64 = if v[0] == '+' || v[0] == '-' { 1 } else { 0 }
+    let a = cn.digits(v, i)
+    if a < v.len() && v[a] == '.' {
+        let b = cn.digits(v, a + 1)
+        if b == a + 1 { return false }
+        a = b
+    } else if a == i { return false }
+    if a + 1 < v.len() && (v[a] | 32) == 'e' {
+        let s = if v[a + 1] == '+' || v[a + 1] == '-' { a + 2 } else { a + 1 }
+        let b = cn.digits(v, s)
+        if b > s { a = b }
+    }
+    let r = v[a..]
+    std.bytes.eq(r, b"ic") || std.bytes.eq(r, b"ric") || std.bytes.eq(r, b"rcap") || std.bytes.eq(r, b"rch") || std.bytes.eq(r, b"rex")
+}
+
+fn cn.whole_call(v: [u8], name: [u8]) -> bool {
+    v.len() > name.len() + 2 && v[name.len()] == '(' && v[v.len() - 1] == ')' && cn.at_ci(v, 0, name)
+}
+
+fn cn.is_color_fn(v: [u8]) -> bool {
+    if v.len() == 0 || v[v.len() - 1] != ')' { return false }
+    cn.whole_call(v, b"rgb") || cn.whole_call(v, b"rgba") || cn.whole_call(v, b"hsl") || cn.whole_call(v, b"hsla")
+        || cn.whole_call(v, b"hwb") || cn.whole_call(v, b"lab") || cn.whole_call(v, b"lch") || cn.whole_call(v, b"oklab")
+        || cn.whole_call(v, b"oklch") || cn.whole_call(v, b"color-mix") || cn.whole_call(v, b"color")
+        || cn.whole_call(v, b"light-dark") || cn.whole_call(v, b"contrast-color") || cn.whole_call(v, b"device-cmyk")
+        || cn.whole_call(v, b"--alpha")
+}
+
+fn cn.is_image(v: [u8]) -> bool {
+    // The JavaScript pattern is case sensitive here, unlike the color functions.
+    if v.len() == 0 || v[v.len() - 1] != ')' { return false }
+    let from: u64 = if cn.at(v, 0, b"repeating-") { 10 } else { 0 }
+    let r = v[from..]
+    let grad = cn.exact_call(r, b"linear-gradient") || cn.exact_call(r, b"radial-gradient") || cn.exact_call(r, b"conic-gradient")
+    grad || from == 0 && (cn.exact_call(v, b"url") || cn.exact_call(v, b"image") || cn.exact_call(v, b"image-set") || cn.exact_call(v, b"cross-fade") || cn.exact_call(v, b"element"))
+}
+
+fn cn.exact_call(v: [u8], name: [u8]) -> bool {
+    v.len() > name.len() + 2 && v[name.len()] == '(' && v[v.len() - 1] == ')' && cn.at(v, 0, name)
+}
+
+/// End of `-?((\d+)?\.?(\d+)[a-z]+|0)` at `i`, or 0.
+fn cn.shadow_part(v: [u8], from: u64) -> u64 {
+    let i = if from < v.len() && v[from] == '-' { from + 1 } else { from }
+    let a = cn.digits(v, i)
+    let end = a
+    if a < v.len() && v[a] == '.' { end = cn.digits(v, a + 1); if end == a + 1 { return 0 } }
+    if end == i { return 0 }
+    let u = end
+    while u < v.len() && v[u] >= 'a' && v[u] <= 'z' { u = u + 1 }
+    if u > end { return u }
+    if v[i] == '0' { i + 1 } else { 0 }
+}
+
+fn cn.is_shadow(v: [u8]) -> bool {
+    let i: u64 = if cn.at(v, 0, b"inset_") { 6 } else { 0 }
+    let a = cn.shadow_part(v, i)
+    a > 0 && a < v.len() && v[a] == '_' && cn.shadow_part(v, a + 1) > 0
+}
+
+fn cn.same_ci(v: [u8], s: [u8]) -> bool { v.len() == s.len() && cn.at_ci(v, 0, s) }
+
+fn cn.is_mask_position(v: [u8]) -> bool {
+    let u: u64 = 0
+    while u < v.len() && v[u] == '_' { u = u + 1 }
+    let s = if u < v.len() && (v[u] == '+' || v[u] == '-') { u + 1 } else { u }
+    let hit = s < v.len() && cn.digit(v[s]) || s + 1 < v.len() && v[s] == '.' && cn.digit(v[s + 1])
+    let w: u64 = 0
+    while w < v.len() && (cn.word(v[w]) || v[w] == '-') { w = w + 1 }
+    hit = hit || w > 0 && w < v.len() && v[w] == '('
+    let end = v.len()
+    while end > u && v[end - 1] == '_' { end = end - 1 }
+    let r = v[u..end]
+    hit = hit || cn.same_ci(r, b"inherit") || cn.same_ci(r, b"initial") || cn.same_ci(r, b"revert") || cn.same_ci(r, b"revert-layer") || cn.same_ci(r, b"unset")
+    hit && !cn.is_color_fn(v)
+}
+
+/// 1: `[...]`, 2: `(...)`, 0: neither.
+@inline
+pub fn cn.shape(v: [u8]) -> u64 {
+    let n = v.len()
+    if n < 3 { return 0 }
+    if v[0] == '[' && v[n - 1] == ']' { 1 } else if v[0] == '(' && v[n - 1] == ')' { 2 } else { 0 }
+}
+
+fn cn.labelled(id: u64, label: [u8]) -> bool {
+    match id {
+        10 | 19 => std.bytes.eq(label, b"length"),
+        11 | 20 => std.bytes.eq(label, b"number") || std.bytes.eq(label, b"weight"),
+        12 | 21 => std.bytes.eq(label, b"family-name"),
+        13 | 22 => std.bytes.eq(label, b"position") || std.bytes.eq(label, b"percentage"),
+        14 | 23 => std.bytes.eq(label, b"length") || std.bytes.eq(label, b"size") || std.bytes.eq(label, b"bg-size"),
+        15 | 24 => std.bytes.eq(label, b"image") || std.bytes.eq(label, b"url"),
+        16 | 25 => std.bytes.eq(label, b"shadow"),
+        17 | 26 => !std.bytes.eq(label, b"color"),
+        18 => std.bytes.eq(label, b"number"),
+        _ => false,
+    }
+}
+
+/// Runs check `id` on `v`; `shape` is `cn.shape(v)` and `from` is `cn.content(v)`, or 1.
+pub fn cn.check(id: u64, v: [u8], shape: u64, from: u64) -> bool {
+    if id >= 8 {
+        if id == 8 { return shape == 1 }
+        if id == 9 { return shape == 2 }
+        if shape != (if id < 19 { 1 } else { 2 }) { return false }
+        if from > 1 { return cn.labelled(id, v[1..from - 1]) }
+        let c = v[1..v.len() - 1]
+        return match id {
+            10 => cn.is_length(c),
+            11 | 20 | 25 | 26 => true,
+            15 => cn.is_image(c),
+            16 => cn.is_shadow(c),
+            17 => cn.is_mask_position(c),
+            18 => cn.is_num(c),
+            _ => false,
+        }
+    }
+    match id {
+        5 => true,
+        6 => shape == 0,
+        7 => cn.is_container(v),
+        _ => shape == 0 && match id {
+            0 => cn.is_frac(v),
+            1 => cn.is_num(v),
+            2 => cn.is_int(v),
+            3 => v.len() > 1 && v[v.len() - 1] == '%' && cn.is_num(v[..v.len() - 1]),
+            _ => cn.is_tshirt(v),
+        },
+    }
+}
+
+/// Values fall into kinds by their first and last bytes. The kind alone decides most checks:
+/// 0 text, 1 two characters, 2 may be a number, 3 up to eight digits, 4 `[...]`, 5 `(...)`, 6 `@...`
+pub const cn.KINDS: u64 = 7
+/// Per kind, one bit per check id: checks that some value of the kind passes.
+pub const cn.CAN_PASS: [u64; 7] = [0x60, 0x70, 0x7F, 0x7F, 0x7FD20, 0x7F80220, 0xE0]
+/// Checks that every value of the kind passes.
+pub const cn.ALWAYS_PASSES: [u64; 7] = [0x60, 0x60, 0x60, 0x66, 0x120, 0x220, 0x60]
+
+/// Kind of the value `v`.
+@inline(always)
+@overflow(wrap)
+fn cn.kind(v: [u8]) -> u64 {
+    let n = v.len()
+    if n == 0 { return 0 }
+    let c = v[0]
+    if c >= 'a' && c <= 'z' { return if n == 2 { 1 } else { 0 } }
+    if cn.digit(c) {
+        if n > 8 { return 2 }
+        for d in v { if !cn.digit(d) { return 2 } }
+        return 3
+    }
+    let shape = cn.shape(v)
+    if shape != 0 { return shape + 3 }
+    if c == '+' || c == '-' || c == '.' || c == 'I' { return 2 }
+    if c == '@' { 6 } else if n == 2 { 1 } else { 0 }
+}

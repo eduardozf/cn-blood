@@ -1,0 +1,5 @@
+.blood/
+*.o
+out/
+bench/node_modules/
+bench/data/

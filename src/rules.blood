@@ -1,0 +1,470 @@
+// Default Tailwind CSS v4 class rules, matching tailwind-merge 3.7.3 by Dany Castillo (MIT).
+// Edit this text to change the rules; tables.blood compiles it into lookup tables at build time.
+namespace cn
+
+/// One group per line: `name pattern...`. `<num>`, `<arb>` and so on are value checks (checks.blood).
+/// Order matters: a later line wins an identical pattern, and checks run in the order listed.
+pub const cn.GROUPS: str = r#"aspect aspect-auto aspect-square aspect-<frac> aspect-<arb> aspect-<var> aspect-video
+container container
+container-type @container @container-normal @container-size @container-<var> @container-<arb>
+container-named <cq>
+columns columns-<num> columns-auto columns-<arb> columns-<var> columns-<tshirt>
+break-after break-after-auto break-after-avoid break-after-all break-after-avoid-page break-after-page break-after-left break-after-right break-after-column
+break-before break-before-auto break-before-avoid break-before-all break-before-avoid-page break-before-page break-before-left break-before-right break-before-column
+break-inside break-inside-auto break-inside-avoid break-inside-avoid-page break-inside-avoid-column
+box-decoration box-decoration-slice box-decoration-clone
+box box-border box-content
+display block inline-block inline flex inline-flex table inline-table table-caption table-cell table-column table-column-group table-footer-group table-header-group table-row-group table-row flow-root grid inline-grid contents list-item hidden
+sr sr-only
+not-sr not-sr-only
+float float-right float-left float-none float-start float-end
+clear clear-left clear-right clear-both clear-none clear-start clear-end
+isolation isolate isolation-auto
+contain contain-none contain-content contain-strict contain-<var> contain-<arb>
+contain-size contain-size contain-inline-size
+contain-layout contain-layout
+contain-paint contain-paint
+contain-style contain-style
+object-fit object-contain object-cover object-fill object-none object-scale-down
+object-position object-center object-top object-bottom object-left object-right object-top-left object-left-top object-top-right object-right-top object-bottom-right object-right-bottom object-bottom-left object-left-bottom object-<var> object-<arb>
+overflow overflow-auto overflow-hidden overflow-clip overflow-visible overflow-scroll
+overflow-x overflow-x-auto overflow-x-hidden overflow-x-clip overflow-x-visible overflow-x-scroll
+overflow-y overflow-y-auto overflow-y-hidden overflow-y-clip overflow-y-visible overflow-y-scroll
+overscroll overscroll-auto overscroll-contain overscroll-none
+overscroll-x overscroll-x-auto overscroll-x-contain overscroll-x-none
+overscroll-y overscroll-y-auto overscroll-y-contain overscroll-y-none
+position static fixed absolute relative sticky
+inset inset-<frac> inset-full inset-auto inset-<var> inset-<arb> inset-px inset-<num>
+inset-x inset-x-<frac> inset-x-full inset-x-auto inset-x-<var> inset-x-<arb> inset-x-px inset-x-<num>
+inset-y inset-y-<frac> inset-y-full inset-y-auto inset-y-<var> inset-y-<arb> inset-y-px inset-y-<num>
+start inset-s-<frac> inset-s-full inset-s-auto inset-s-<var> inset-s-<arb> inset-s-px inset-s-<num> start-<frac> start-full start-auto start-<var> start-<arb> start-px start-<num>
+end inset-e-<frac> inset-e-full inset-e-auto inset-e-<var> inset-e-<arb> inset-e-px inset-e-<num> end-<frac> end-full end-auto end-<var> end-<arb> end-px end-<num>
+inset-bs inset-bs-<frac> inset-bs-full inset-bs-auto inset-bs-<var> inset-bs-<arb> inset-bs-px inset-bs-<num>
+inset-be inset-be-<frac> inset-be-full inset-be-auto inset-be-<var> inset-be-<arb> inset-be-px inset-be-<num>
+top top-<frac> top-full top-auto top-<var> top-<arb> top-px top-<num>
+right right-<frac> right-full right-auto right-<var> right-<arb> right-px right-<num>
+bottom bottom-<frac> bottom-full bottom-auto bottom-<var> bottom-<arb> bottom-px bottom-<num>
+left left-<frac> left-full left-auto left-<var> left-<arb> left-px left-<num>
+visibility visible invisible collapse
+z z-<int> z-auto z-<var> z-<arb>
+basis basis-<frac> basis-full basis-auto basis-<tshirt> basis-<var> basis-<arb> basis-px basis-<num>
+flex-direction flex-row flex-row-reverse flex-col flex-col-reverse
+flex-wrap flex-nowrap flex-wrap flex-wrap-reverse
+flex flex-<num> flex-<frac> flex-auto flex-initial flex-none flex-<var> flex-<arb>
+grow grow grow-<num> grow-<var> grow-<arb>
+shrink shrink shrink-<num> shrink-<var> shrink-<arb>
+order order-<int> order-first order-last order-none order-<var> order-<arb>
+grid-cols grid-cols-<int> grid-cols-none grid-cols-subgrid grid-cols-<var> grid-cols-<arb>
+col-start-end col-auto col-span-full col-span-<int> col-span-<var> col-span-<arb> col-<int> col-<var> col-<arb>
+col-start col-start-<int> col-start-auto col-start-<var> col-start-<arb>
+col-end col-end-<int> col-end-auto col-end-<var> col-end-<arb>
+grid-rows grid-rows-<int> grid-rows-none grid-rows-subgrid grid-rows-<var> grid-rows-<arb>
+row-start-end row-auto row-span-full row-span-<int> row-span-<var> row-span-<arb> row-<int> row-<var> row-<arb>
+row-start row-start-<int> row-start-auto row-start-<var> row-start-<arb>
+row-end row-end-<int> row-end-auto row-end-<var> row-end-<arb>
+grid-flow grid-flow-row grid-flow-col grid-flow-dense grid-flow-row-dense grid-flow-col-dense
+auto-cols auto-cols-auto auto-cols-min auto-cols-max auto-cols-fr auto-cols-<num> auto-cols-<var> auto-cols-<arb>
+auto-rows auto-rows-auto auto-rows-min auto-rows-max auto-rows-fr auto-rows-<num> auto-rows-<var> auto-rows-<arb>
+gap gap-<var> gap-<arb> gap-px gap-<num>
+gap-x gap-x-<var> gap-x-<arb> gap-x-px gap-x-<num>
+gap-y gap-y-<var> gap-y-<arb> gap-y-px gap-y-<num>
+justify-content justify-start justify-end justify-center justify-between justify-around justify-evenly justify-stretch justify-baseline justify-center-safe justify-end-safe justify-normal
+justify-items justify-items-start justify-items-end justify-items-center justify-items-stretch justify-items-center-safe justify-items-end-safe justify-items-normal
+justify-self justify-self-auto justify-self-start justify-self-end justify-self-center justify-self-stretch justify-self-center-safe justify-self-end-safe
+align-content content-normal content-start content-end content-center content-between content-around content-evenly content-stretch content-baseline content-center-safe content-end-safe
+align-items items-start items-end items-center items-stretch items-center-safe items-end-safe items-baseline items-baseline-last
+align-self self-auto self-start self-end self-center self-stretch self-center-safe self-end-safe self-baseline self-baseline-last
+place-content place-content-start place-content-end place-content-center place-content-between place-content-around place-content-evenly place-content-stretch place-content-baseline place-content-center-safe place-content-end-safe
+place-items place-items-start place-items-end place-items-center place-items-stretch place-items-center-safe place-items-end-safe place-items-baseline
+place-self place-self-auto place-self-start place-self-end place-self-center place-self-stretch place-self-center-safe place-self-end-safe
+p p-<var> p-<arb> p-px p-<num>
+px px-<var> px-<arb> px-px px-<num>
+py py-<var> py-<arb> py-px py-<num>
+ps ps-<var> ps-<arb> ps-px ps-<num>
+pe pe-<var> pe-<arb> pe-px pe-<num>
+pbs pbs-<var> pbs-<arb> pbs-px pbs-<num>
+pbe pbe-<var> pbe-<arb> pbe-px pbe-<num>
+pt pt-<var> pt-<arb> pt-px pt-<num>
+pr pr-<var> pr-<arb> pr-px pr-<num>
+pb pb-<var> pb-<arb> pb-px pb-<num>
+pl pl-<var> pl-<arb> pl-px pl-<num>
+m m-auto m-<var> m-<arb> m-px m-<num>
+mx mx-auto mx-<var> mx-<arb> mx-px mx-<num>
+my my-auto my-<var> my-<arb> my-px my-<num>
+ms ms-auto ms-<var> ms-<arb> ms-px ms-<num>
+me me-auto me-<var> me-<arb> me-px me-<num>
+mbs mbs-auto mbs-<var> mbs-<arb> mbs-px mbs-<num>
+mbe mbe-auto mbe-<var> mbe-<arb> mbe-px mbe-<num>
+mt mt-auto mt-<var> mt-<arb> mt-px mt-<num>
+mr mr-auto mr-<var> mr-<arb> mr-px mr-<num>
+mb mb-auto mb-<var> mb-<arb> mb-px mb-<num>
+ml ml-auto ml-<var> ml-<arb> ml-px ml-<num>
+space-x space-x-<var> space-x-<arb> space-x-px space-x-<num>
+space-x-reverse space-x-reverse
+space-y space-y-<var> space-y-<arb> space-y-px space-y-<num>
+space-y-reverse space-y-reverse
+size size-<frac> size-auto size-full size-dvw size-dvh size-lvw size-lvh size-svw size-svh size-min size-max size-fit size-<var> size-<arb> size-px size-<num>
+inline-size inline-auto inline-<tshirt> inline-<frac> inline-screen inline-full inline-dvw inline-lvw inline-svw inline-min inline-max inline-fit inline-<var> inline-<arb> inline-px inline-<num>
+min-inline-size min-inline-auto min-inline-<tshirt> min-inline-<frac> min-inline-screen min-inline-full min-inline-dvw min-inline-lvw min-inline-svw min-inline-min min-inline-max min-inline-fit min-inline-<var> min-inline-<arb> min-inline-px min-inline-<num>
+max-inline-size max-inline-none max-inline-<tshirt> max-inline-<frac> max-inline-screen max-inline-full max-inline-dvw max-inline-lvw max-inline-svw max-inline-min max-inline-max max-inline-fit max-inline-<var> max-inline-<arb> max-inline-px max-inline-<num>
+block-size block-auto block-<frac> block-screen block-full block-lh block-dvh block-lvh block-svh block-min block-max block-fit block-<var> block-<arb> block-px block-<num>
+min-block-size min-block-auto min-block-<frac> min-block-screen min-block-full min-block-lh min-block-dvh min-block-lvh min-block-svh min-block-min min-block-max min-block-fit min-block-<var> min-block-<arb> min-block-px min-block-<num>
+max-block-size max-block-none max-block-<frac> max-block-screen max-block-full max-block-lh max-block-dvh max-block-lvh max-block-svh max-block-min max-block-max max-block-fit max-block-<var> max-block-<arb> max-block-px max-block-<num>
+w w-<tshirt> w-screen w-<frac> w-auto w-full w-dvw w-dvh w-lvw w-lvh w-svw w-svh w-min w-max w-fit w-<var> w-<arb> w-px w-<num>
+min-w min-w-<tshirt> min-w-screen min-w-none min-w-<frac> min-w-auto min-w-full min-w-dvw min-w-dvh min-w-lvw min-w-lvh min-w-svw min-w-svh min-w-min min-w-max min-w-fit min-w-<var> min-w-<arb> min-w-px min-w-<num>
+max-w max-w-<tshirt> max-w-screen max-w-none max-w-prose max-w-screen-<tshirt> max-w-<frac> max-w-auto max-w-full max-w-dvw max-w-dvh max-w-lvw max-w-lvh max-w-svw max-w-svh max-w-min max-w-max max-w-fit max-w-<var> max-w-<arb> max-w-px max-w-<num>
+h h-screen h-lh h-<frac> h-auto h-full h-dvw h-dvh h-lvw h-lvh h-svw h-svh h-min h-max h-fit h-<var> h-<arb> h-px h-<num>
+min-h min-h-screen min-h-lh min-h-none min-h-<frac> min-h-auto min-h-full min-h-dvw min-h-dvh min-h-lvw min-h-lvh min-h-svw min-h-svh min-h-min min-h-max min-h-fit min-h-<var> min-h-<arb> min-h-px min-h-<num>
+max-h max-h-screen max-h-lh max-h-none max-h-<frac> max-h-auto max-h-full max-h-dvw max-h-dvh max-h-lvw max-h-lvh max-h-svw max-h-svh max-h-min max-h-max max-h-fit max-h-<var> max-h-<arb> max-h-px max-h-<num>
+font-size text-base text-<tshirt> text-<var:len> text-<arb:len>
+font-smoothing antialiased subpixel-antialiased
+font-style italic not-italic
+font-weight font-thin font-extralight font-light font-normal font-medium font-semibold font-bold font-extrabold font-black font-<var:weight> font-<arb:weight>
+font-stretch font-stretch-ultra-condensed font-stretch-extra-condensed font-stretch-condensed font-stretch-semi-condensed font-stretch-normal font-stretch-semi-expanded font-stretch-expanded font-stretch-extra-expanded font-stretch-ultra-expanded font-stretch-<pct> font-stretch-<var> font-stretch-<arb>
+font-family font-<var:family> font-<arb:family> font-<nonarb>
+font-features font-features-<var> font-features-<arb>
+fvn-normal normal-nums
+fvn-ordinal ordinal
+fvn-slashed-zero slashed-zero
+fvn-figure lining-nums oldstyle-nums
+fvn-spacing proportional-nums tabular-nums
+fvn-fraction diagonal-fractions stacked-fractions
+tracking tracking-tighter tracking-tight tracking-normal tracking-wide tracking-wider tracking-widest tracking-<var> tracking-<arb>
+line-clamp line-clamp-<num> line-clamp-none line-clamp-<var> line-clamp-<arb>
+leading leading-none leading-none leading-tight leading-snug leading-normal leading-relaxed leading-loose leading-<var> leading-<arb> leading-px leading-<num>
+list-image list-image-none list-image-<var> list-image-<arb>
+list-style-position list-inside list-outside
+list-style-type list-disc list-decimal list-none list-<var> list-<arb>
+text-alignment text-left text-center text-right text-justify text-start text-end
+placeholder-color placeholder-<any> placeholder-<var> placeholder-<arb>
+text-color text-<any> text-<var> text-<arb>
+text-decoration underline overline line-through no-underline
+text-decoration-style decoration-solid decoration-dashed decoration-dotted decoration-double decoration-wavy
+text-decoration-thickness decoration-<num> decoration-from-font decoration-auto decoration-<var:len> decoration-<var:pos> decoration-<arb:len>
+text-decoration-color decoration-<any> decoration-<var> decoration-<arb>
+underline-offset underline-offset-<num> underline-offset-auto underline-offset-<var> underline-offset-<arb>
+text-transform uppercase lowercase capitalize normal-case
+text-overflow text-ellipsis text-clip
+truncate truncate
+text-wrap text-wrap text-nowrap text-balance text-pretty
+indent indent-<var> indent-<arb> indent-px indent-<num>
+tab-size tab-<int> tab-<var> tab-<arb>
+vertical-align align-baseline align-top align-middle align-bottom align-text-top align-text-bottom align-sub align-super align-<var> align-<arb>
+whitespace whitespace-normal whitespace-nowrap whitespace-pre whitespace-pre-line whitespace-pre-wrap whitespace-break-spaces
+break break-normal break-words break-all break-keep
+wrap wrap-break-word wrap-anywhere wrap-normal
+hyphens hyphens-none hyphens-manual hyphens-auto
+content content-none content-<var> content-<arb>
+bg-attachment bg-fixed bg-local bg-scroll
+bg-clip bg-clip-border bg-clip-padding bg-clip-content bg-clip-text
+bg-origin bg-origin-border bg-origin-padding bg-origin-content
+bg-position bg-center bg-top bg-bottom bg-left bg-right bg-top-left bg-left-top bg-top-right bg-right-top bg-bottom-right bg-right-bottom bg-bottom-left bg-left-bottom bg-<var:pos> bg-<arb:pos> bg-position-<var> bg-position-<arb>
+bg-repeat bg-no-repeat bg-repeat bg-repeat-x bg-repeat-y bg-repeat-space bg-repeat-round
+bg-size bg-auto bg-cover bg-contain bg-<var:size> bg-<arb:size> bg-size-<var> bg-size-<arb>
+bg-image bg-none bg-linear-to-t bg-linear-to-tr bg-linear-to-r bg-linear-to-br bg-linear-to-b bg-linear-to-bl bg-linear-to-l bg-linear-to-tl bg-linear-<int> bg-linear-<var> bg-linear-<arb> bg-radial bg-radial-<var> bg-radial-<arb> bg-conic bg-conic-<int> bg-conic-<var> bg-conic-<arb> bg-<var:image> bg-<arb:image>
+bg-color bg-<any> bg-<var> bg-<arb>
+gradient-from-pos from-<pct> from-<var:len> from-<arb:len>
+gradient-via-pos via-<pct> via-<var:len> via-<arb:len>
+gradient-to-pos to-<pct> to-<var:len> to-<arb:len>
+gradient-from from-<any> from-<var> from-<arb>
+gradient-via via-<any> via-<var> via-<arb>
+gradient-to to-<any> to-<var> to-<arb>
+rounded rounded rounded-none rounded-full rounded-<tshirt> rounded-<var> rounded-<arb>
+rounded-s rounded-s rounded-s-none rounded-s-full rounded-s-<tshirt> rounded-s-<var> rounded-s-<arb>
+rounded-e rounded-e rounded-e-none rounded-e-full rounded-e-<tshirt> rounded-e-<var> rounded-e-<arb>
+rounded-t rounded-t rounded-t-none rounded-t-full rounded-t-<tshirt> rounded-t-<var> rounded-t-<arb>
+rounded-r rounded-r rounded-r-none rounded-r-full rounded-r-<tshirt> rounded-r-<var> rounded-r-<arb>
+rounded-b rounded-b rounded-b-none rounded-b-full rounded-b-<tshirt> rounded-b-<var> rounded-b-<arb>
+rounded-l rounded-l rounded-l-none rounded-l-full rounded-l-<tshirt> rounded-l-<var> rounded-l-<arb>
+rounded-ss rounded-ss rounded-ss-none rounded-ss-full rounded-ss-<tshirt> rounded-ss-<var> rounded-ss-<arb>
+rounded-se rounded-se rounded-se-none rounded-se-full rounded-se-<tshirt> rounded-se-<var> rounded-se-<arb>
+rounded-ee rounded-ee rounded-ee-none rounded-ee-full rounded-ee-<tshirt> rounded-ee-<var> rounded-ee-<arb>
+rounded-es rounded-es rounded-es-none rounded-es-full rounded-es-<tshirt> rounded-es-<var> rounded-es-<arb>
+rounded-tl rounded-tl rounded-tl-none rounded-tl-full rounded-tl-<tshirt> rounded-tl-<var> rounded-tl-<arb>
+rounded-tr rounded-tr rounded-tr-none rounded-tr-full rounded-tr-<tshirt> rounded-tr-<var> rounded-tr-<arb>
+rounded-br rounded-br rounded-br-none rounded-br-full rounded-br-<tshirt> rounded-br-<var> rounded-br-<arb>
+rounded-bl rounded-bl rounded-bl-none rounded-bl-full rounded-bl-<tshirt> rounded-bl-<var> rounded-bl-<arb>
+border-w border border-<num> border-<var:len> border-<arb:len>
+border-w-x border-x border-x-<num> border-x-<var:len> border-x-<arb:len>
+border-w-y border-y border-y-<num> border-y-<var:len> border-y-<arb:len>
+border-w-s border-s border-s-<num> border-s-<var:len> border-s-<arb:len>
+border-w-e border-e border-e-<num> border-e-<var:len> border-e-<arb:len>
+border-w-bs border-bs border-bs-<num> border-bs-<var:len> border-bs-<arb:len>
+border-w-be border-be border-be-<num> border-be-<var:len> border-be-<arb:len>
+border-w-t border-t border-t-<num> border-t-<var:len> border-t-<arb:len>
+border-w-r border-r border-r-<num> border-r-<var:len> border-r-<arb:len>
+border-w-b border-b border-b-<num> border-b-<var:len> border-b-<arb:len>
+border-w-l border-l border-l-<num> border-l-<var:len> border-l-<arb:len>
+divide-x divide-x divide-x-<num> divide-x-<var:len> divide-x-<arb:len>
+divide-x-reverse divide-x-reverse
+divide-y divide-y divide-y-<num> divide-y-<var:len> divide-y-<arb:len>
+divide-y-reverse divide-y-reverse
+border-style border-solid border-dashed border-dotted border-double border-hidden border-none
+divide-style divide-solid divide-dashed divide-dotted divide-double divide-hidden divide-none
+border-color border-<any> border-<var> border-<arb>
+border-color-x border-x-<any> border-x-<var> border-x-<arb>
+border-color-y border-y-<any> border-y-<var> border-y-<arb>
+border-color-s border-s-<any> border-s-<var> border-s-<arb>
+border-color-e border-e-<any> border-e-<var> border-e-<arb>
+border-color-bs border-bs-<any> border-bs-<var> border-bs-<arb>
+border-color-be border-be-<any> border-be-<var> border-be-<arb>
+border-color-t border-t-<any> border-t-<var> border-t-<arb>
+border-color-r border-r-<any> border-r-<var> border-r-<arb>
+border-color-b border-b-<any> border-b-<var> border-b-<arb>
+border-color-l border-l-<any> border-l-<var> border-l-<arb>
+divide-color divide-<any> divide-<var> divide-<arb>
+outline-style outline-solid outline-dashed outline-dotted outline-double outline-none outline-hidden
+outline-offset outline-offset-<num> outline-offset-<var> outline-offset-<arb>
+outline-w outline outline-<num> outline-<var:len> outline-<arb:len>
+outline-color outline-<any> outline-<var> outline-<arb>
+shadow shadow shadow-inner shadow-none shadow-<tshirt> shadow-<var:shadow> shadow-<arb:shadow>
+shadow-color shadow-<any> shadow-<var> shadow-<arb>
+inset-shadow inset-shadow-none inset-shadow-<tshirt> inset-shadow-<var:shadow> inset-shadow-<arb:shadow>
+inset-shadow-color inset-shadow-<any> inset-shadow-<var> inset-shadow-<arb>
+ring-w ring ring-<num> ring-<var:len> ring-<arb:len>
+ring-w-inset ring-inset
+ring-color ring-<any> ring-<var> ring-<arb>
+ring-offset-w ring-offset-<num> ring-offset-<arb:len>
+ring-offset-color ring-offset-<any> ring-offset-<var> ring-offset-<arb>
+inset-ring-w inset-ring inset-ring-<num> inset-ring-<var:len> inset-ring-<arb:len>
+inset-ring-color inset-ring-<any> inset-ring-<var> inset-ring-<arb>
+text-shadow text-shadow-none text-shadow-<tshirt> text-shadow-<var:shadow> text-shadow-<arb:shadow>
+text-shadow-color text-shadow-<any> text-shadow-<var> text-shadow-<arb>
+opacity opacity-<num> opacity-<var> opacity-<arb>
+mix-blend mix-blend-normal mix-blend-multiply mix-blend-screen mix-blend-overlay mix-blend-darken mix-blend-lighten mix-blend-color-dodge mix-blend-color-burn mix-blend-hard-light mix-blend-soft-light mix-blend-difference mix-blend-exclusion mix-blend-hue mix-blend-saturation mix-blend-color mix-blend-luminosity mix-blend-plus-darker mix-blend-plus-lighter
+bg-blend bg-blend-normal bg-blend-multiply bg-blend-screen bg-blend-overlay bg-blend-darken bg-blend-lighten bg-blend-color-dodge bg-blend-color-burn bg-blend-hard-light bg-blend-soft-light bg-blend-difference bg-blend-exclusion bg-blend-hue bg-blend-saturation bg-blend-color bg-blend-luminosity
+mask-clip mask-clip-border mask-clip-padding mask-clip-content mask-clip-fill mask-clip-stroke mask-clip-view mask-no-clip
+mask-composite mask-add mask-subtract mask-intersect mask-exclude
+mask-image-linear-pos mask-linear-<num> mask-linear-<var> mask-linear-<arb>
+mask-image-linear-from-pos mask-linear-from-<num> mask-linear-from-<pct> mask-linear-from-<var:mask> mask-linear-from-<arb:mask>
+mask-image-linear-to-pos mask-linear-to-<num> mask-linear-to-<pct> mask-linear-to-<var:mask> mask-linear-to-<arb:mask>
+mask-image-linear-from-color mask-linear-from-<any> mask-linear-from-<var> mask-linear-from-<arb>
+mask-image-linear-to-color mask-linear-to-<any> mask-linear-to-<var> mask-linear-to-<arb>
+mask-image-t-from-pos mask-t-from-<num> mask-t-from-<pct> mask-t-from-<var:mask> mask-t-from-<arb:mask>
+mask-image-t-to-pos mask-t-to-<num> mask-t-to-<pct> mask-t-to-<var:mask> mask-t-to-<arb:mask>
+mask-image-t-from-color mask-t-from-<any> mask-t-from-<var> mask-t-from-<arb>
+mask-image-t-to-color mask-t-to-<any> mask-t-to-<var> mask-t-to-<arb>
+mask-image-r-from-pos mask-r-from-<num> mask-r-from-<pct> mask-r-from-<var:mask> mask-r-from-<arb:mask>
+mask-image-r-to-pos mask-r-to-<num> mask-r-to-<pct> mask-r-to-<var:mask> mask-r-to-<arb:mask>
+mask-image-r-from-color mask-r-from-<any> mask-r-from-<var> mask-r-from-<arb>
+mask-image-r-to-color mask-r-to-<any> mask-r-to-<var> mask-r-to-<arb>
+mask-image-b-from-pos mask-b-from-<num> mask-b-from-<pct> mask-b-from-<var:mask> mask-b-from-<arb:mask>
+mask-image-b-to-pos mask-b-to-<num> mask-b-to-<pct> mask-b-to-<var:mask> mask-b-to-<arb:mask>
+mask-image-b-from-color mask-b-from-<any> mask-b-from-<var> mask-b-from-<arb>
+mask-image-b-to-color mask-b-to-<any> mask-b-to-<var> mask-b-to-<arb>
+mask-image-l-from-pos mask-l-from-<num> mask-l-from-<pct> mask-l-from-<var:mask> mask-l-from-<arb:mask>
+mask-image-l-to-pos mask-l-to-<num> mask-l-to-<pct> mask-l-to-<var:mask> mask-l-to-<arb:mask>
+mask-image-l-from-color mask-l-from-<any> mask-l-from-<var> mask-l-from-<arb>
+mask-image-l-to-color mask-l-to-<any> mask-l-to-<var> mask-l-to-<arb>
+mask-image-x-from-pos mask-x-from-<num> mask-x-from-<pct> mask-x-from-<var:mask> mask-x-from-<arb:mask>
+mask-image-x-to-pos mask-x-to-<num> mask-x-to-<pct> mask-x-to-<var:mask> mask-x-to-<arb:mask>
+mask-image-x-from-color mask-x-from-<any> mask-x-from-<var> mask-x-from-<arb>
+mask-image-x-to-color mask-x-to-<any> mask-x-to-<var> mask-x-to-<arb>
+mask-image-y-from-pos mask-y-from-<num> mask-y-from-<pct> mask-y-from-<var:mask> mask-y-from-<arb:mask>
+mask-image-y-to-pos mask-y-to-<num> mask-y-to-<pct> mask-y-to-<var:mask> mask-y-to-<arb:mask>
+mask-image-y-from-color mask-y-from-<any> mask-y-from-<var> mask-y-from-<arb>
+mask-image-y-to-color mask-y-to-<any> mask-y-to-<var> mask-y-to-<arb>
+mask-image-radial mask-radial-<var> mask-radial-<arb>
+mask-image-radial-from-pos mask-radial-from-<num> mask-radial-from-<pct> mask-radial-from-<var:mask> mask-radial-from-<arb:mask>
+mask-image-radial-to-pos mask-radial-to-<num> mask-radial-to-<pct> mask-radial-to-<var:mask> mask-radial-to-<arb:mask>
+mask-image-radial-from-color mask-radial-from-<any> mask-radial-from-<var> mask-radial-from-<arb>
+mask-image-radial-to-color mask-radial-to-<any> mask-radial-to-<var> mask-radial-to-<arb>
+mask-image-radial-shape mask-circle mask-ellipse
+mask-image-radial-size mask-radial-closest-side mask-radial-closest-corner mask-radial-farthest-side mask-radial-farthest-corner
+mask-image-radial-pos mask-radial-at-center mask-radial-at-top mask-radial-at-bottom mask-radial-at-left mask-radial-at-right mask-radial-at-top-left mask-radial-at-left-top mask-radial-at-top-right mask-radial-at-right-top mask-radial-at-bottom-right mask-radial-at-right-bottom mask-radial-at-bottom-left mask-radial-at-left-bottom mask-radial-at-<var> mask-radial-at-<arb>
+mask-image-conic-pos mask-conic-<num> mask-conic-<var> mask-conic-<arb>
+mask-image-conic-from-pos mask-conic-from-<num> mask-conic-from-<pct> mask-conic-from-<var:mask> mask-conic-from-<arb:mask>
+mask-image-conic-to-pos mask-conic-to-<num> mask-conic-to-<pct> mask-conic-to-<var:mask> mask-conic-to-<arb:mask>
+mask-image-conic-from-color mask-conic-from-<any> mask-conic-from-<var> mask-conic-from-<arb>
+mask-image-conic-to-color mask-conic-to-<any> mask-conic-to-<var> mask-conic-to-<arb>
+mask-mode mask-alpha mask-luminance mask-match
+mask-origin mask-origin-border mask-origin-padding mask-origin-content mask-origin-fill mask-origin-stroke mask-origin-view
+mask-position mask-center mask-top mask-bottom mask-left mask-right mask-top-left mask-left-top mask-top-right mask-right-top mask-bottom-right mask-right-bottom mask-bottom-left mask-left-bottom mask-<var:pos> mask-<arb:pos> mask-position-<var> mask-position-<arb>
+mask-repeat mask-no-repeat mask-repeat mask-repeat-x mask-repeat-y mask-repeat-space mask-repeat-round
+mask-size mask-auto mask-cover mask-contain mask-<var:size> mask-<arb:size> mask-size-<var> mask-size-<arb>
+mask-type mask-type-alpha mask-type-luminance
+mask-image mask-none mask-<var> mask-<arb>
+filter filter filter-none filter-<var> filter-<arb>
+blur blur blur-none blur-<tshirt> blur-<var> blur-<arb>
+brightness brightness-<num> brightness-<var> brightness-<arb>
+contrast contrast-<num> contrast-<var> contrast-<arb>
+drop-shadow drop-shadow drop-shadow-none drop-shadow-<tshirt> drop-shadow-<var:shadow> drop-shadow-<arb:shadow>
+drop-shadow-color drop-shadow-<any> drop-shadow-<var> drop-shadow-<arb>
+grayscale grayscale grayscale-<num> grayscale-<var> grayscale-<arb>
+hue-rotate hue-rotate-<num> hue-rotate-<var> hue-rotate-<arb>
+invert invert invert-<num> invert-<var> invert-<arb>
+saturate saturate-<num> saturate-<var> saturate-<arb>
+sepia sepia sepia-<num> sepia-<var> sepia-<arb>
+backdrop-filter backdrop-filter backdrop-filter-none backdrop-filter-<var> backdrop-filter-<arb>
+backdrop-blur backdrop-blur backdrop-blur-none backdrop-blur-<tshirt> backdrop-blur-<var> backdrop-blur-<arb>
+backdrop-brightness backdrop-brightness-<num> backdrop-brightness-<var> backdrop-brightness-<arb>
+backdrop-contrast backdrop-contrast-<num> backdrop-contrast-<var> backdrop-contrast-<arb>
+backdrop-grayscale backdrop-grayscale backdrop-grayscale-<num> backdrop-grayscale-<var> backdrop-grayscale-<arb>
+backdrop-hue-rotate backdrop-hue-rotate-<num> backdrop-hue-rotate-<var> backdrop-hue-rotate-<arb>
+backdrop-invert backdrop-invert backdrop-invert-<num> backdrop-invert-<var> backdrop-invert-<arb>
+backdrop-opacity backdrop-opacity-<num> backdrop-opacity-<var> backdrop-opacity-<arb>
+backdrop-saturate backdrop-saturate-<num> backdrop-saturate-<var> backdrop-saturate-<arb>
+backdrop-sepia backdrop-sepia backdrop-sepia-<num> backdrop-sepia-<var> backdrop-sepia-<arb>
+border-collapse border-collapse border-separate
+border-spacing border-spacing-<var> border-spacing-<arb> border-spacing-px border-spacing-<num>
+border-spacing-x border-spacing-x-<var> border-spacing-x-<arb> border-spacing-x-px border-spacing-x-<num>
+border-spacing-y border-spacing-y-<var> border-spacing-y-<arb> border-spacing-y-px border-spacing-y-<num>
+table-layout table-auto table-fixed
+caption caption-top caption-bottom
+transition transition transition-all transition-colors transition-opacity transition-shadow transition-transform transition-none transition-<var> transition-<arb>
+transition-behavior transition-normal transition-discrete
+duration duration-<num> duration-initial duration-<var> duration-<arb>
+ease ease-linear ease-initial ease-in ease-out ease-in-out ease-<var> ease-<arb>
+delay delay-<num> delay-<var> delay-<arb>
+animate animate-none animate-spin animate-ping animate-pulse animate-bounce animate-<var> animate-<arb>
+backface backface-hidden backface-visible
+perspective perspective-dramatic perspective-near perspective-normal perspective-midrange perspective-distant perspective-none perspective-<var> perspective-<arb>
+perspective-origin perspective-origin-center perspective-origin-top perspective-origin-bottom perspective-origin-left perspective-origin-right perspective-origin-top-left perspective-origin-left-top perspective-origin-top-right perspective-origin-right-top perspective-origin-bottom-right perspective-origin-right-bottom perspective-origin-bottom-left perspective-origin-left-bottom perspective-origin-<var> perspective-origin-<arb>
+rotate rotate-none rotate-<num> rotate-<var> rotate-<arb>
+rotate-x rotate-x-none rotate-x-<num> rotate-x-<var> rotate-x-<arb>
+rotate-y rotate-y-none rotate-y-<num> rotate-y-<var> rotate-y-<arb>
+rotate-z rotate-z-none rotate-z-<num> rotate-z-<var> rotate-z-<arb>
+scale scale-none scale-<num> scale-<var> scale-<arb>
+scale-x scale-x-none scale-x-<num> scale-x-<var> scale-x-<arb>
+scale-y scale-y-none scale-y-<num> scale-y-<var> scale-y-<arb>
+scale-z scale-z-none scale-z-<num> scale-z-<var> scale-z-<arb>
+scale-3d scale-3d
+skew skew-<num> skew-<var> skew-<arb>
+skew-x skew-x-<num> skew-x-<var> skew-x-<arb>
+skew-y skew-y-<num> skew-y-<var> skew-y-<arb>
+transform transform-<var> transform-<arb> transform transform-none transform-gpu transform-cpu
+transform-origin origin-center origin-top origin-bottom origin-left origin-right origin-top-left origin-left-top origin-top-right origin-right-top origin-bottom-right origin-right-bottom origin-bottom-left origin-left-bottom origin-<var> origin-<arb>
+transform-style transform-3d transform-flat
+transform-box transform-content transform-border transform-fill transform-stroke transform-view
+translate translate-<frac> translate-full translate-<var> translate-<arb> translate-px translate-<num>
+translate-x translate-x-<frac> translate-x-full translate-x-<var> translate-x-<arb> translate-x-px translate-x-<num>
+translate-y translate-y-<frac> translate-y-full translate-y-<var> translate-y-<arb> translate-y-px translate-y-<num>
+translate-z translate-z-<frac> translate-z-full translate-z-<var> translate-z-<arb> translate-z-px translate-z-<num>
+translate-none translate-none
+translate-3d translate-3d
+zoom zoom-<int> zoom-<var> zoom-<arb>
+accent accent-<any> accent-<var> accent-<arb>
+appearance appearance-none appearance-auto
+caret-color caret-<any> caret-<var> caret-<arb>
+color-scheme scheme-normal scheme-dark scheme-light scheme-light-dark scheme-only-dark scheme-only-light
+cursor cursor-auto cursor-default cursor-pointer cursor-wait cursor-text cursor-move cursor-help cursor-not-allowed cursor-none cursor-context-menu cursor-progress cursor-cell cursor-crosshair cursor-vertical-text cursor-alias cursor-copy cursor-no-drop cursor-grab cursor-grabbing cursor-all-scroll cursor-col-resize cursor-row-resize cursor-n-resize cursor-e-resize cursor-s-resize cursor-w-resize cursor-ne-resize cursor-nw-resize cursor-se-resize cursor-sw-resize cursor-ew-resize cursor-ns-resize cursor-nesw-resize cursor-nwse-resize cursor-zoom-in cursor-zoom-out cursor-<var> cursor-<arb>
+field-sizing field-sizing-fixed field-sizing-content
+pointer-events pointer-events-auto pointer-events-none
+resize resize-none resize resize-y resize-x
+scroll-behavior scroll-auto scroll-smooth
+scrollbar-thumb-color scrollbar-thumb-<any> scrollbar-thumb-<var> scrollbar-thumb-<arb>
+scrollbar-track-color scrollbar-track-<any> scrollbar-track-<var> scrollbar-track-<arb>
+scrollbar-gutter scrollbar-gutter-auto scrollbar-gutter-stable scrollbar-gutter-both
+scrollbar-w scrollbar-auto scrollbar-thin scrollbar-none
+scroll-m scroll-m-<var> scroll-m-<arb> scroll-m-px scroll-m-<num>
+scroll-mx scroll-mx-<var> scroll-mx-<arb> scroll-mx-px scroll-mx-<num>
+scroll-my scroll-my-<var> scroll-my-<arb> scroll-my-px scroll-my-<num>
+scroll-ms scroll-ms-<var> scroll-ms-<arb> scroll-ms-px scroll-ms-<num>
+scroll-me scroll-me-<var> scroll-me-<arb> scroll-me-px scroll-me-<num>
+scroll-mbs scroll-mbs-<var> scroll-mbs-<arb> scroll-mbs-px scroll-mbs-<num>
+scroll-mbe scroll-mbe-<var> scroll-mbe-<arb> scroll-mbe-px scroll-mbe-<num>
+scroll-mt scroll-mt-<var> scroll-mt-<arb> scroll-mt-px scroll-mt-<num>
+scroll-mr scroll-mr-<var> scroll-mr-<arb> scroll-mr-px scroll-mr-<num>
+scroll-mb scroll-mb-<var> scroll-mb-<arb> scroll-mb-px scroll-mb-<num>
+scroll-ml scroll-ml-<var> scroll-ml-<arb> scroll-ml-px scroll-ml-<num>
+scroll-p scroll-p-<var> scroll-p-<arb> scroll-p-px scroll-p-<num>
+scroll-px scroll-px-<var> scroll-px-<arb> scroll-px-px scroll-px-<num>
+scroll-py scroll-py-<var> scroll-py-<arb> scroll-py-px scroll-py-<num>
+scroll-ps scroll-ps-<var> scroll-ps-<arb> scroll-ps-px scroll-ps-<num>
+scroll-pe scroll-pe-<var> scroll-pe-<arb> scroll-pe-px scroll-pe-<num>
+scroll-pbs scroll-pbs-<var> scroll-pbs-<arb> scroll-pbs-px scroll-pbs-<num>
+scroll-pbe scroll-pbe-<var> scroll-pbe-<arb> scroll-pbe-px scroll-pbe-<num>
+scroll-pt scroll-pt-<var> scroll-pt-<arb> scroll-pt-px scroll-pt-<num>
+scroll-pr scroll-pr-<var> scroll-pr-<arb> scroll-pr-px scroll-pr-<num>
+scroll-pb scroll-pb-<var> scroll-pb-<arb> scroll-pb-px scroll-pb-<num>
+scroll-pl scroll-pl-<var> scroll-pl-<arb> scroll-pl-px scroll-pl-<num>
+snap-align snap-start snap-end snap-center snap-align-none
+snap-stop snap-normal snap-always
+snap-type snap-none snap-x snap-y snap-both
+snap-strictness snap-mandatory snap-proximity
+touch touch-auto touch-none touch-manipulation
+touch-x touch-pan-x touch-pan-left touch-pan-right
+touch-y touch-pan-y touch-pan-up touch-pan-down
+touch-pz touch-pinch-zoom
+select select-none select-text select-all select-auto
+will-change will-change-auto will-change-scroll will-change-contents will-change-transform will-change-<var> will-change-<arb>
+fill fill-none fill-<any> fill-<var> fill-<arb>
+stroke-w stroke-<num> stroke-<var:len> stroke-<arb:len> stroke-<arb:num>
+stroke stroke-none stroke-<any> stroke-<var> stroke-<arb>
+forced-color-adjust forced-color-adjust-auto forced-color-adjust-none
+"#
+
+/// `group other...`: a class from `group` overrides earlier classes from `other`.
+pub const cn.CONFLICTS: str = r#"container-named container-type
+overflow overflow-x overflow-y
+overscroll overscroll-x overscroll-y
+inset inset-x inset-y inset-bs inset-be start end top right bottom left
+inset-x start end right left
+inset-y inset-bs inset-be top bottom
+flex basis grow shrink
+gap gap-x gap-y
+place-content align-content justify-content
+place-items align-items justify-items
+place-self align-self justify-self
+p px py ps pe pbs pbe pt pr pb pl
+px ps pe pr pl
+py pbs pbe pt pb
+m mx my ms me mbs mbe mt mr mb ml
+mx ms me mr ml
+my mbs mbe mt mb
+size w h
+font-size leading
+fvn-normal fvn-ordinal fvn-slashed-zero fvn-figure fvn-spacing fvn-fraction
+fvn-ordinal fvn-normal
+fvn-slashed-zero fvn-normal
+fvn-figure fvn-normal
+fvn-spacing fvn-normal
+fvn-fraction fvn-normal
+line-clamp display overflow
+truncate text-overflow overflow overflow-x overflow-y whitespace
+sr not-sr position size w h p px py ps pe pbs pbe pt pr pb pl m mx my ms me mbs mbe mt mr mb ml overflow overflow-x overflow-y whitespace
+not-sr sr
+rounded rounded-s rounded-e rounded-t rounded-r rounded-b rounded-l rounded-ss rounded-se rounded-ee rounded-es rounded-tl rounded-tr rounded-br rounded-bl
+rounded-s rounded-ss rounded-es
+rounded-e rounded-se rounded-ee
+rounded-t rounded-tl rounded-tr
+rounded-r rounded-tr rounded-br
+rounded-b rounded-br rounded-bl
+rounded-l rounded-tl rounded-bl
+border-spacing border-spacing-x border-spacing-y
+border-w border-w-x border-w-y border-w-s border-w-e border-w-bs border-w-be border-w-t border-w-r border-w-b border-w-l
+border-w-x border-w-s border-w-e border-w-r border-w-l
+border-w-y border-w-bs border-w-be border-w-t border-w-b
+border-color border-color-x border-color-y border-color-s border-color-e border-color-bs border-color-be border-color-t border-color-r border-color-b border-color-l
+border-color-x border-color-s border-color-e border-color-r border-color-l
+border-color-y border-color-bs border-color-be border-color-t border-color-b
+mask-image-x-from-pos mask-image-r-from-pos mask-image-l-from-pos
+mask-image-x-to-pos mask-image-r-to-pos mask-image-l-to-pos
+mask-image-x-from-color mask-image-r-from-color mask-image-l-from-color
+mask-image-x-to-color mask-image-r-to-color mask-image-l-to-color
+mask-image-y-from-pos mask-image-t-from-pos mask-image-b-from-pos
+mask-image-y-to-pos mask-image-t-to-pos mask-image-b-to-pos
+mask-image-y-from-color mask-image-t-from-color mask-image-b-from-color
+mask-image-y-to-color mask-image-t-to-color mask-image-b-to-color
+translate translate-x translate-y translate-none
+translate-none translate translate-x translate-y translate-z translate-3d
+translate-x translate-none
+translate-y translate-none
+translate-z translate-none
+translate-3d translate-none
+scroll-m scroll-mx scroll-my scroll-ms scroll-me scroll-mbs scroll-mbe scroll-mt scroll-mr scroll-mb scroll-ml
+scroll-mx scroll-ms scroll-me scroll-mr scroll-ml
+scroll-my scroll-mbs scroll-mbe scroll-mt scroll-mb
+scroll-p scroll-px scroll-py scroll-ps scroll-pe scroll-pbs scroll-pbe scroll-pt scroll-pr scroll-pb scroll-pl
+scroll-px scroll-ps scroll-pe scroll-pr scroll-pl
+scroll-py scroll-pbs scroll-pbe scroll-pt scroll-pb
+contain contain-size contain-layout contain-paint contain-style
+contain-size contain
+contain-layout contain
+contain-paint contain
+contain-style contain
+touch touch-x touch-y touch-pz
+touch-x touch
+touch-y touch
+touch-pz touch
+"#

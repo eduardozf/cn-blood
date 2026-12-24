@@ -1,0 +1,84 @@
+namespace cn
+
+const C1: str = cn.merge("px-2 py-1 bg-red-500 hover:bg-red-100 p-3 bg-[#B91C1C]")
+
+test "merges while compiling" { assert C1 == "hover:bg-red-100 p-3 bg-[#B91C1C]" }
+
+test "basic conflicts" {
+    assert cn.merge("px-2 p-4") == "p-4"
+    assert cn.merge("text-sm/6 leading-4 text-lg/7") == "text-lg/7"
+    assert cn.merge("hover:focus:p-1 focus:hover:p-2 !p-3 p-4!") == "focus:hover:p-2 p-4!"
+    assert cn.cn(["flex px-1", "", "px-2"]) == "flex px-2"
+}
+
+test "a remembered class keeps its new variants" {
+    let m = cn.Merger.new()
+    let out = std.bytes.Bytes.new()
+    m.merge_into("p-1 p-2", mut out)
+    out.clear()
+    m.merge_into("hover:p-1 focus:p-2 p-1", mut out)
+    assert out.to_str()? == "hover:p-1 focus:p-2 p-1"
+}
+
+/// testdata/cases.tsv: input, tab, what tailwind-merge 3.7.3 returns for it.
+test "matches tailwind-merge one list at a time, in batches, and with learned classes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = std.sys.Fs.read_text("testdata/cases.tsv")?
+        let input = std.bytes.Bytes.new()
+        let want = std.bytes.Bytes.new()
+        let count: u64 = 0
+        let m = cn.Merger.new()
+        let one = std.bytes.Bytes.new()
+        for line in data.lines() {
+            let tab = line.find("\t")?
+            assert cn.merge(line[..tab].clone()) == line[tab + 1..]
+            one.clear()
+            m.merge_into(line[..tab], mut one)
+            assert std.bytes.eq(one.view_of(), line[tab + 1..])
+            input.push_str(line[..tab])
+            input.push_byte('\n')
+            want.push_str(line[tab + 1..])
+            want.push_byte('\n')
+            count = count + 1
+        }
+        assert count == 8000
+        let pool = cn.Pool.new()
+        for learned in [false, true] {
+            if learned { pool.learn(input.view_of()) }
+            pool.merge_lines(input.view_of())
+            let got = std.bytes.Bytes.new()
+            for i in 0..pool.count() { got.push_bytes(pool.piece(i)) }
+            assert std.bytes.eq(got.view_of(), want.view_of())
+        }
+    }
+}
+
+test "handles empty input and lists longer than a batch" {
+    assert cn.merge("") == ""
+    assert cn.merge("  \n ") == ""
+    let long = ""
+    for _ in 0..9000 { long.push("p-1 ") }
+    let m = cn.Merger.new()
+    let out = std.bytes.Bytes.new()
+    m.merge_into(long, mut out)
+    assert out.to_str()? == "p-1"
+}
+
+test "keeps classes that are only variants" {
+    provide { std.tasks.PoolTasks } {
+        let pool = cn.Pool.new()
+        let text = "aspect-auto : hover: aspect-square\n"
+        pool.learn(text)
+        pool.merge_lines(text)
+        assert std.bytes.eq(pool.piece(0), ": hover: aspect-square\n")
+        for word in cn.GROUPS.split(" ") {
+            if word.contains("<") || word.contains("\n") || word.is_empty() { continue }
+            let line = "${word} :\n"
+            pool.merge_lines(line)
+            assert std.bytes.eq(pool.piece(0), line)
+            let line = ": ${word}\n"
+            pool.merge_lines(line)
+            assert std.bytes.eq(pool.piece(0), line)
+        }
+    }
+}
