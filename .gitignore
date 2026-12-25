@@ -3,3 +3,5 @@
 out/
 bench/node_modules/
 bench/data/
+npm/node_modules/
+*.tgz

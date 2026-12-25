@@ -1,6 +1,6 @@
 // The JavaScript side: node js.mjs LIBRARY MODE ... One library and one measurement per process.
 // Warms up first and prints "<ns per call> <result characters of one pass>".
-// Libraries: cn, cnfast, tailwind-merge (with clsx, the usual `cn` helper), and their special modes:
+// Libraries: cn-blood (../npm), cn, cnfast, tailwind-merge (with clsx, the usual `cn` helper), and their special modes:
 //   cn-uncached, tailwind-merge-uncached   without their caches of whole lists: quicker for lists that never come back
 //   cnfast-site                            one function per call place, from `createCallSiteCn`
 // Modes; see `src/bench.blood` for the files:
@@ -19,6 +19,8 @@ const started = performance.now()
 const [library, mode, file, ...rest] = isMainThread ? process.argv.slice(2) : workerData.args
 
 const load = {
+  // The npm package of this repository.
+  'cn-blood': async () => (await import('../npm/index.js')).cn,
   cn: async () => (await import('cn')).cn,
   // What cn's own benchmark calls "cn-nocache".
   'cn-uncached': async () => {

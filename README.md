@@ -45,11 +45,35 @@ That third row is **over 1,000× faster than `tailwind-merge`**. Not every lead 
 
 ## Can I use it in my React app?
 
-Not today. This is a compiled Blood program, and the others are JavaScript libraries, so you can’t `import` it into a
-React app. Keep using [`cn`](https://github.com/shadcn-ui/cn) there: it’s great.
+Yes. As with shadcn/ui, you copy the code into your project:
 
-Use this one if you write Blood, if you have a pile of class lists to clean up from the command line, or if you just want
-to see what this job costs when nothing slows it down.
+1. Copy [`index.js`](npm/index.js), [`index.d.ts`](npm/index.d.ts), [`engine.js`](npm/engine.js) and the two license
+   files from [`npm`](npm) into `lib/cn-blood`.
+2. Make this all of `lib/utils.ts`, if it only has `cn`:
+
+```ts
+export { cn } from "./cn-blood"
+```
+
+Your components stay as they are.
+
+It is the same Blood code, compiled to WebAssembly. That makes it slower than the native program above, but still faster
+than the others:
+
+| A new class list | `cn-blood` | `cn` | `cnfast` | `clsx` + `tailwind-merge` |
+|---|---:|---:|---:|---:|
+| Chromium | **248 ns** | 496 ns (2.0×) | 660 ns (2.7×) | 1,453 ns (5.9×) |
+| WebKit, the engine of Safari | **225 ns** | 698 ns (3.1×) | 586 ns (2.6×) | 1,599 ns (7.1×) |
+| Node.js | **249 ns** | 729 ns (2.9×) | 930 ns (3.7×) | 2,004 ns (8.1×) |
+
+Calls that repeat take 7 to 10 ns in a browser, about the same as `cn`.
+
+**The catch is size.** It adds 21 KB to your page, gzipped. `cn` adds 11 KB, and `clsx` + `tailwind-merge` 9 KB. In most
+apps nobody will notice the speed: 1,000 new lists take 0.25 ms here and 0.5 ms with `cn`. It pays off when you build many
+different class lists, as in big tables, editors and pages rendered on the server.
+
+**Keep your library** if you use `extendTailwindMerge` or a class prefix, or run on Cloudflare Workers or the Next.js edge
+runtime. [All the numbers and requirements](npm/README.md).
 
 ## What it looks like
 
@@ -191,8 +215,8 @@ held as `cn.List`; “text” is plain strings through `cache.cn`.
 
 **Before you quote a number**
 
-- **This is a compiled program against JavaScript in Node.js.** You can’t call it from a React app. It shows what this
-  job can cost, not what your app would gain.
+- **This is a compiled program against JavaScript in Node.js.** In a React app you would use the
+  [version for React apps](npm/README.md), which is slower than this and has its own numbers.
 - **The lead is smallest when the same calls repeat as plain text.** JavaScript knows a string it has seen by its
   address, while Blood compares every byte. With up to 1,000 different calls, the lead over the closest rival is 1.05× to
   2.7×. In a separate test, even a C program that was told the right entry, and only compared the text, led
@@ -260,7 +284,12 @@ must fit in a single 64-bit word.
 | Numeric and arbitrary value checks | [checks.blood](src/checks.blood) |
 | Merge logic, batches and threads | [merge.blood](src/merge.blood) |
 | Remembered lists and joins | [cache.blood](src/cache.blood) |
-| Regression tests | [cn_tests.blood](src/cn_tests.blood) |
+| The WebAssembly engine | [web.blood](src/web.blood) |
+| The JavaScript around it | [npm/index.js](npm/index.js) |
+| Regression tests | [cn_tests.blood](src/cn_tests.blood), [npm/test.mjs](npm/test.mjs) |
+
+After a change to the rules or the engine, run `npm install && npm run build && npm test` in `npm`. The build also needs
+`wasm-ld`, which comes with LLVM.
 
 When [reporting a merge bug](https://github.com/eduardozf/cn-blood/issues/new),
 include the input, expected output and actual output.

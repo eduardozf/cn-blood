@@ -1,0 +1,320 @@
+// The engine for JavaScript, compiled to WebAssembly. Only flat memory crosses that border, so the
+// caller keeps it and passes it to each call: what classes mean, the variants seen, and room to work.
+namespace cn
+
+/// A class of up to 64 bytes and what it means. `at` also holds the text length, from bit 48.
+@repr(C)
+@derive(Copy)
+pub struct cn.WebMemo { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, at: u64, mask: u64 }
+
+/// Groups seen in one word of one context; valid while `stamp` equals the call's.
+@repr(C)
+@derive(Copy)
+pub struct cn.WebSeen { stamp: u64, bits: u64 }
+
+/// A context: the hash of its text, and start << 32 | length in `text`. Its number is its place + 1.
+@repr(C)
+@derive(Copy)
+pub struct cn.WebName { hash: u64, at: u64 }
+
+/// Instead of a number of pieces: the result is the list itself.
+const cn.WEB_SAME: u32 = 1u32 << 24
+/// Hashes of lists that `head` has room for, after its first 3 numbers.
+const cn.WEB_LISTS: u64 = 32768
+
+/// Fills `tables`. The caller does this once, before the first `web_merge`.
+@export("cn_start")
+pub fn cn.web_start(mut tables: [cn.Tables]) { cn.unpack(cn.PACKED, mut tables[0]) }
+
+/// Merges `src[..len]`; `src` must have 64 more bytes. All other memory starts as zeros and belongs to the
+/// engine. For lists of up to n bytes, `names` needs a power of 2 from n / 2 up, `text` 4 * n, `runs` 6 * n + 64,
+/// and `seen` 8 for each of `names` and 8 more. The length of `memo` must be a power of 2 too.
+/// Returns twice the number of pieces of `src` that make up the result, joined by spaces, or twice `cn.WEB_SAME`
+/// when it is `src` itself; plus 1 if this list was here lately. `runs` holds them as (start, end), last piece first.
+@export("cn_merge")
+@overflow(wrap)
+pub fn cn.web_merge(tables: [cn.Tables], mut head: [u64], mut memo: [cn.WebMemo], mut names: [cn.WebName], mut seen: [cn.WebSeen], mut text: [u8], mut runs: [u32], src: [u8], len: u32) -> u32 {
+    if head[1] > names.len() / 2 || head[2] > text.len() / 2 { cn.web_reset(mut head, mut memo, mut names) }
+    let stamp = head[0] + 1
+    head[0] = stamp
+    let n = len.to_u64()
+    if n == 0 { return cn.WEB_SAME * 2 }
+    let count: u64 = 0
+    let hash = n
+    let end = n
+    let start: u64 = n + 2
+    let at = (n - 1) & ~15u64
+    let strange = false
+    loop {
+        let v = std.simd.u8x16.load(src, at)
+        let mask = 32 - std.num.min(n - at, 16)
+        hash = (hash ^ std.bytes.load_u64_le(src, at) & std.bytes.load_u64_le(cn.HEAD_MASK, mask)) * cn.MULTIPLY
+        hash = ((hash ^ (hash >> 32)) + (std.bytes.load_u64_le(src, at + 8) & std.bytes.load_u64_le(cn.HEAD_MASK, mask + 8))) * 0xD6E8FEB86659FD93
+        hash = hash ^ (hash >> 29)
+        let inside = if n - at >= 16 { 65535u64 } else { (1u64 << (n - at)) - 1 }
+        let marks = if strange { 0 } else { cn.web_marks(v) & inside }
+        while marks != 0 {
+            let bit = 63 - marks.leading_zeros()
+            marks = marks ^ (1u64 << bit)
+            let from = at + bit
+            if src[from] != 32 { strange = true; break }
+            if from + 1 < end && cn.web_keep(mut head, mut runs, tables, mut memo, mut names, mut seen, mut text, src, from + 1, end, stamp) {
+                count = cn.web_piece(mut runs, count, from + 1, end, start)
+                start = from + 1
+            }
+            end = from
+        }
+        if at == 0 { break }
+        at = at - 16
+    }
+    let known = cn.web_seen(mut head, hash, stamp)
+    if strange { return cn.web_strange(mut head, tables, mut memo, mut names, mut seen, mut text, mut runs, src, n) * 2 + known }
+    if end > 0 && cn.web_keep(mut head, mut runs, tables, mut memo, mut names, mut seen, mut text, src, 0, end, stamp) {
+        count = cn.web_piece(mut runs, count, 0, end, start)
+        start = 0
+    }
+    (if count == 1 && start == 0 && runs[1].to_u64() == n { cn.WEB_SAME } else { count.to_u32() }) * 2 + known
+}
+
+/// Adds a class to the pieces, to the last one if that starts right after it. Returns how many there are then.
+@inline(always)
+fn cn.web_piece(mut runs: [u32], count: u64, from: u64, end: u64, start: u64) -> u64 {
+    if start == end + 1 { runs[count * 2 - 2] = from.to_u32(); return count }
+    runs[count * 2] = from.to_u32()
+    runs[count * 2 + 1] = end.to_u32()
+    count + 1
+}
+
+/// 1 if the list with this hash was here lately. Else it takes one of its 4 places: any, so that lists that
+/// come again and again in one order do not always push each other out.
+@overflow(wrap)
+fn cn.web_seen(mut head: [u64], hash: u64, stamp: u64) -> u32 {
+    let at = 3 + (hash >> 51) * 4
+    for i in at..at + 4 { if head[i] == hash { return 1 } }
+    head[at + ((stamp * cn.MULTIPLY) >> 62)] = hash
+    0
+}
+
+/// Where `v` has white space or bytes that could start one.
+@inline(always)
+fn cn.web_marks(v: simd<u8, 16>) -> u64 { ((v <= std.simd.u8x16.splat(32)) | (v >= std.simd.u8x16.splat(0xC2))).bitmask().to_u64() }
+
+/// `web_merge` for a list with tabs, line breaks or characters outside of ASCII.
+@inline(never)
+fn cn.web_strange(mut head: [u64], tables: [cn.Tables], mut memo: [cn.WebMemo], mut names: [cn.WebName], mut seen: [cn.WebSeen], mut text: [u8], mut runs: [u32], src: [u8], n: u64) -> u32 {
+    // Another stamp: some classes may have been marked already.
+    let stamp = head[0] + 1
+    head[0] = stamp
+    let found: u64 = 0
+    let tokens = runs.len() / 3
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let s = cn.space_len(src, i)
+        if s == 0 { i = i + 1; continue }
+        if i > start { runs[tokens + found * 2] = start.to_u32(); runs[tokens + found * 2 + 1] = i.to_u32(); found = found + 1 }
+        i = i + s
+        start = i
+    }
+    if n > start { runs[tokens + found * 2] = start.to_u32(); runs[tokens + found * 2 + 1] = n.to_u32(); found = found + 1 }
+    let count: u64 = 0
+    while found > 0 {
+        found = found - 1
+        let from = runs[tokens + found * 2]
+        let end = runs[tokens + found * 2 + 1]
+        if !cn.web_keep(mut head, mut runs, tables, mut memo, mut names, mut seen, mut text, src, from.to_u64(), end.to_u64(), stamp) { continue }
+        runs[count * 2] = from
+        runs[count * 2 + 1] = end
+        count = count + 1
+    }
+    count.to_u32()
+}
+
+/// Whether the class `src[from..end]` stays. Marks what it overrides.
+@inline(always)
+@overflow(wrap)
+fn cn.web_keep(mut head: [u64], mut runs: [u32], tables: [cn.Tables], mut memo: [cn.WebMemo], mut names: [cn.WebName], mut seen: [cn.WebSeen], mut text: [u8], src: [u8], from: u64, end: u64, stamp: u64) -> bool {
+    let info = cn.web_lookup(mut head, mut runs, tables, mut memo, mut names, mut text, src, from, end)
+    let slot = info.at >> 6
+    let s = seen[slot]
+    let bits = if s.stamp == stamp { s.bits } else { 0 }
+    if (bits >> (info.at & 63)) & 1 == 1 { return false }
+    seen[slot] = cn.WebSeen { stamp, bits: bits | info.mask }
+    true
+}
+
+/// What a class means, from memory when possible.
+@inline(always)
+@overflow(wrap)
+fn cn.web_lookup(mut head: [u64], mut runs: [u32], tables: [cn.Tables], mut memo: [cn.WebMemo], mut names: [cn.WebName], mut text: [u8], src: [u8], from: u64, end: u64) -> cn.Info {
+    let n = end - from
+    if n > 64 { return cn.web_parse(mut head, mut runs, tables, mut names, mut text, src, from, end) }
+    let low = if n > 32 { 32 } else { n }
+    let x = cn.head_words(src, from, low, 0)
+    let hash = cn.memo_hash(x.a, x.b, x.c, x.d)
+    let y = cn.Memo { a: 0, b: 0, c: 0, d: 0, at: 0, mask: 0 }
+    if n > 32 {
+        y = cn.head_words(src, from + 32, n - 32, 0)
+        hash = hash ^ cn.memo_hash(y.a, y.b, y.c, y.d).rotate_right(17)
+    }
+    let slot = (hash >> 40) & (memo.len() - 1)
+    let k = memo[slot]
+    if ((k.a ^ x.a) | (k.b ^ x.b) | (k.c ^ x.c) | (k.d ^ x.d) | ((k.at >> 48) ^ n)) == 0 && (n <= 32 || ((k.e ^ y.a) | (k.f ^ y.b) | (k.g ^ y.c) | (k.h ^ y.d)) == 0) {
+        return cn.Info { at: k.at & cn.AT_BITS, mask: k.mask }
+    }
+    cn.web_second(mut head, mut runs, tables, mut memo, mut names, mut text, src, from, end, slot, x, y)
+}
+
+/// A class that is not in its first place: it may be in the neighbor's, or new.
+@inline(never)
+@overflow(wrap)
+fn cn.web_second(mut head: [u64], mut runs: [u32], tables: [cn.Tables], mut memo: [cn.WebMemo], mut names: [cn.WebName], mut text: [u8], src: [u8], from: u64, end: u64, slot: u64, x: cn.Memo, y: cn.Memo) -> cn.Info {
+    let n = end - from
+    let first = memo[slot]
+    let k = memo[slot ^ 1]
+    if ((k.a ^ x.a) | (k.b ^ x.b) | (k.c ^ x.c) | (k.d ^ x.d) | (k.e ^ y.a) | (k.f ^ y.b) | (k.g ^ y.c) | (k.h ^ y.d) | ((k.at >> 48) ^ n)) == 0 {
+        memo[slot ^ 1] = first
+        memo[slot] = k
+        return cn.Info { at: k.at & cn.AT_BITS, mask: k.mask }
+    }
+    let info = cn.web_parse(mut head, mut runs, tables, mut names, mut text, src, from, end)
+    let new = cn.WebMemo { a: x.a, b: x.b, c: x.c, d: x.d, e: y.a, f: y.b, g: y.c, h: y.d, at: info.at | (n << 48), mask: info.mask }
+    if first.at == 0 { memo[slot] = new } else { memo[slot ^ 1] = new }
+    info
+}
+
+/// Full parse, as `cn.parse_marked` does it. Numbers of variants hold as long as `names` does.
+@inline(never)
+fn cn.web_parse(mut head: [u64], mut runs: [u32], tables: [cn.Tables], mut names: [cn.WebName], mut text: [u8], src: [u8], from: u64, end: u64) -> cn.Info {
+    // The last third of `runs` holds the variants, as (start, end).
+    let parts = runs.len() / 3 * 2
+    let count: u64 = 0
+    let base = from
+    let slash: u64 = 0
+    let square: i64 = 0
+    let round: i64 = 0
+    let i = from
+    while i < end {
+        let c = src[i]
+        i = i + 1
+        if cn.SPECIAL[c.to_u64()] == 0 { continue }
+        if square == 0 && round == 0 {
+            if c == ':' {
+                runs[parts + count * 2] = base.to_u32()
+                runs[parts + count * 2 + 1] = (i - 1).to_u32()
+                count = count + 1
+                base = i
+                continue
+            }
+            if c == '/' { slash = i - 1; continue }
+        }
+        if c == '[' { square = square + 1 }
+        else if c == ']' { square = square - 1 }
+        else if c == '(' { round = round + 1 }
+        else if c == ')' { round = round - 1 }
+        else if c == '\\' { i = i + 1 }
+        else if c == '"' || c == '\'' {
+            while i < end {
+                if src[i] == '\\' { i = i + 1 } else if src[i] == c { break }
+                i = i + 1
+            }
+            i = i + 1
+        }
+    }
+    let lead = base < end && src[base] == '!'
+    let tail = base < end && src[end - 1] == '!'
+    let lo = if lead && !tail { base + 1 } else { base }
+    let hi = if tail { end - 1 } else { end }
+    let g = cn.NO_GROUP
+    let postfix = false
+    if slash > base {
+        // tailwind-merge shifts the suffix position by one for a leading `!`, even in `!x!`.
+        let cut = std.num.min(lo + (slash - base) - (if lead { 1 } else { 0 }), hi)
+        if cut > lo {
+            g = cn.web_group(tables, src, lo, cut)
+            postfix = g != cn.NO_GROUP
+            if g == tables[0].postfix_group {
+                let whole = cn.web_group(tables, src, lo, hi)
+                if whole != cn.NO_GROUP && whole != g { g = whole; postfix = false }
+            }
+        }
+    }
+    if g == cn.NO_GROUP { g = cn.web_group(tables, src, lo, hi) }
+    if g == cn.NO_GROUP { return cn.Info { at: cn.FREE.to_u64(), mask: 0 } }
+    let from_text = head[2]
+    let to = from_text
+    if count > 1 { cn.web_sort(mut runs, parts, count, src) }
+    for k in 0..count {
+        if k > 0 { text[to] = ':'; to = to + 1 }
+        for x in runs[parts + k * 2].to_u64()..runs[parts + k * 2 + 1].to_u64() { text[to] = src[x]; to = to + 1 }
+    }
+    if lead || tail { text[to] = '!'; to = to + 1 }
+    if g == cn.PROPERTY {
+        // Each property is a group that only overrides itself: the first one of a context of its own.
+        // No text of variants has a space.
+        text[to] = ' '
+        to = to + 1
+        let x = lo + 1
+        while src[x] != ':' { text[to] = src[x]; to = to + 1; x = x + 1 }
+        return cn.Info { at: cn.web_name(mut head, mut names, mut text, to) << 9, mask: 1 }
+    }
+    let at = tables[0].place[g.to_u64()].to_u64()
+    if to != from_text { at = at | (cn.web_name(mut head, mut names, mut text, to) << 9) }
+    cn.Info { at, mask: if postfix { tables[0].overrides_postfix[g.to_u64()] } else { tables[0].overrides[g.to_u64()] } }
+}
+
+@inline(never)
+fn cn.web_group(tables: [cn.Tables], src: [u8], from: u64, end: u64) -> u16 { cn.group_of(tables[0], src, from, end) }
+
+/// Sorts runs of variants whose order does not change the selector.
+fn cn.web_sort(mut runs: [u32], parts: u64, count: u64, src: [u8]) {
+    let first: u64 = 0
+    while first < count {
+        let last = first
+        while last < count && !cn.is_order_sensitive(src[runs[parts + last * 2].to_u64()..runs[parts + last * 2 + 1].to_u64()]) { last = last + 1 }
+        let gap = last - first
+        while gap > 1 {
+            gap = if gap == 2 { 1 } else { gap * 5 / 11 }
+            for i in first + gap..last {
+                let a = runs[parts + i * 2]
+                let b = runs[parts + i * 2 + 1]
+                let j = i
+                while j >= first + gap && std.bytes.cmp(src[runs[parts + (j - gap) * 2].to_u64()..runs[parts + (j - gap) * 2 + 1].to_u64()], src[a.to_u64()..b.to_u64()]) == std.Ordering.Greater {
+                    runs[parts + j * 2] = runs[parts + (j - gap) * 2]
+                    runs[parts + j * 2 + 1] = runs[parts + (j - gap) * 2 + 1]
+                    j = j - gap
+                }
+                runs[parts + j * 2] = a
+                runs[parts + j * 2 + 1] = b
+            }
+        }
+        first = last + 1
+    }
+}
+
+/// The number, from 1, of the context whose text is at `head[2]..to`.
+@overflow(wrap)
+fn cn.web_name(mut head: [u64], mut names: [cn.WebName], mut text: [u8], to: u64) -> u64 {
+    let from = head[2]
+    let hash: u64 = 0
+    for i in from..to { hash = (hash ^ text[i].to_u64()) * cn.MULTIPLY; hash = hash ^ (hash >> 32) }
+    hash = hash | 1
+    let i = (hash >> 20) & (names.len() - 1)
+    while names[i].hash != 0 {
+        let e = names[i]
+        if e.hash == hash && e.at & 0xFFFFFFFF == to - from && std.bytes.eq(text[e.at >> 32..(e.at >> 32) + (to - from)], text[from..to]) { return i + 1 }
+        i = (i + 1) & (names.len() - 1)
+    }
+    names[i] = cn.WebName { hash, at: (from << 32) | (to - from) }
+    head[1] = head[1] + 1
+    head[2] = to
+    i + 1
+}
+
+@cold
+fn cn.web_reset(mut head: [u64], mut memo: [cn.WebMemo], mut names: [cn.WebName]) {
+    head[1] = 0
+    head[2] = 0
+    for i in 0..memo.len() { memo[i].at = 0 }
+    for i in 0..names.len() { names[i].hash = 0 }
+}

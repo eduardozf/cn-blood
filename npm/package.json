@@ -1,0 +1,22 @@
+{
+  "name": "cn-blood",
+  "version": "0.1.0",
+  "description": "A faster cn() for Tailwind CSS: clsx + tailwind-merge in one, written in Blood and compiled to WebAssembly.",
+  "keywords": ["tailwindcss", "tailwind-merge", "clsx", "cn", "classnames", "react", "wasm", "webassembly", "blood"],
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/eduardozf/cn-blood.git", "directory": "npm" },
+  "type": "module",
+  "sideEffects": false,
+  "exports": { ".": { "types": "./index.d.ts", "default": "./index.js" } },
+  "types": "./index.d.ts",
+  "files": ["index.js", "index.d.ts", "engine.js", "LICENSE", "LICENSE-tailwind-merge.txt"],
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node test.mjs"
+  },
+  "devDependencies": {
+    "binaryen": "134.0.0",
+    "clsx": "2.1.1",
+    "tailwind-merge": "3.7.3"
+  }
+}

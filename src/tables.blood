@@ -11,9 +11,12 @@ const cn.SLOTS: u64 = 8192
 const cn.MAX_NODES: u64 = 1536
 
 /// How a node is reached: from its parent, by a pattern segment of at most 16 bytes.
+@repr(C)
 @derive(Copy)
 pub struct cn.Edge { lo: u64, hi: u64, parent: u64 }
 
+@repr(C)
+@derive(Copy)
 pub struct cn.Tables {
     /// Hash of an edge -> its node, or 0. Small, so that it stays in fast memory: most lookups end here,
     /// at an empty slot, because most words are not in the rules.
@@ -102,7 +105,9 @@ fn cn.read_pairs(names: Vec<str>, text: str) -> Vec<(u64, u64)> {
 }
 
 /// Packs each connected island of the conflict graph into one word, largest islands first.
-fn cn.place_groups(mut t: cn.Tables, count: u64, a: Vec<(u64, u64)>, b: Vec<(u64, u64)>) {
+/// Gives word << 6 | bit for each group.
+fn cn.place_groups(count: u64, a: Vec<(u64, u64)>, b: Vec<(u64, u64)>) -> Vec<u64> {
+    let place: Vec<u64> = [0u64 for _ in 0..count]
     let island: Vec<u64> = [g for g in 0..count]
     let changed = true
     while changed {
@@ -129,30 +134,35 @@ fn cn.place_groups(mut t: cn.Tables, count: u64, a: Vec<(u64, u64)>, b: Vec<(u64
             assert w < cn.WORDS
             let bit = if w == 7 { used[w] - 1 } else { used[w] }
             for g in 0..count {
-                if island[g] == i { t.place[g] = (w * 64 + bit).to_u16(); bit = bit + 1 }
+                if island[g] == i { place[g] = w * 64 + bit; bit = bit + 1 }
             }
             used[w] = used[w] + size[i]
         }
     }
     for i in 0..count { assert size[i] <= 64 }
+    place
 }
 
-pub fn cn.compile(groups: str, conflicts: str, conflicts_postfix: str, postfix_group: str) -> cn.Tables {
-    let t = cn.Tables {
-        slots: [0; 8192]
-        edges: [cn.Edge { lo: 0, hi: 0, parent: 0 }; 1536]
-        node_group: [cn.NO_GROUP; 1536]
-        check_from: [0; 10753]
-        checks: [0; 6144]
-        place: [cn.FREE; 512]
-        overrides: [0; 512]
-        overrides_postfix: [0; 512]
-        postfix_group: cn.NO_GROUP
-    }
+/// Writes the numbers `list`: first the low byte of each, then the high bytes. They compress well that way.
+fn cn.pack_list(mut out: Vec<u8>, list: Vec<u64>) {
+    out.push((list.len() & 255).to_u8())
+    out.push((list.len() >> 8).to_u8())
+    for x in list { assert x < 65536; out.push((x & 255).to_u8()) }
+    for x in list { out.push((x >> 8).to_u8()) }
+}
+
+/// The rules in short form: lists of numbers (see `cn.unpack`), then the texts of the nodes, each with a 0 after it.
+pub fn cn.pack(groups: str, conflicts: str, conflicts_postfix: str, postfix_group: str) -> Vec<u8> {
     let names: Vec<str> = []
-    let nodes: u64 = 1
-    // (node, packed check) in rule order; bucketed by node below.
-    let found: Vec<(u64, u16)> = []
+    let texts: Vec<str> = [""]
+    let parents: Vec<u64> = [0]
+    let node_group: Vec<u64> = [0]
+    // The newest child of each node, and the child before each one.
+    let child: Vec<u64> = [0]
+    let older: Vec<u64> = [0]
+    let counts: Vec<u64> = [0]
+    // (node, check, group) in rule order.
+    let found: Vec<(u64, u64, u64)> = []
     for line in groups.lines() {
         if line.is_empty() { continue }
         let words = line.split(" ")
@@ -160,73 +170,160 @@ pub fn cn.compile(groups: str, conflicts: str, conflicts_postfix: str, postfix_g
         assert g < cn.MAX_GROUPS
         names.push(words[0].clone())
         for w in 1..words.len() {
-            let word = words[w].clone()
-            let b: [u8] = word
-            let node: u64 = 0
-            let at: u64 = 0
-            let checked = false
+            let parts = words[w].split("-")
             // `cn.walk` has room for that many.
-            assert word.split("-").len() < 8
-            while at <= b.len() {
-                let end = at
-                while end < b.len() && b[end] != '-' { end = end + 1 }
-                if end > at && b[at] == '<' {
-                    found.push((node, (cn.check_id(word[at + 1..end - 1].clone()) << 9) | g.to_u16()))
+            assert parts.len() < 8
+            let node: u64 = 0
+            let checked = false
+            for part in parts {
+                if part.starts_with("<") {
+                    counts[node] = counts[node] + 1
+                    found.push((node, cn.check_id(part[1..part.len() - 1].clone()).to_u64(), g))
                     checked = true
-                } else {
-                    assert end - at <= 16
-                    let lo = cn.load8(b, at, end)
-                    let hi = cn.load8(b, at + 8, end)
-                    let next = cn.child(t, node, lo, hi)
-                    if next == 0 {
-                        next = nodes
-                        nodes = nodes + 1
-                        assert nodes <= cn.MAX_NODES
-                        let slot = cn.edge_slot(node, lo, hi)
-                        while t.slots[slot] != 0 { slot = (slot + 1) % cn.SLOTS }
-                        t.slots[slot] = next.to_u16()
-                        t.edges[next] = cn.Edge { lo, hi, parent: node }
-                    }
-                    node = next
+                    continue
                 }
-                at = end + 1
+                assert part.len() <= 16
+                let next = child[node]
+                while next != 0 && texts[next] != part { next = older[next] }
+                if next == 0 {
+                    next = texts.len()
+                    texts.push(part.clone())
+                    parents.push(node)
+                    node_group.push(0)
+                    counts.push(0)
+                    child.push(0)
+                    older.push(child[node])
+                    child[node] = next
+                }
+                node = next
             }
-            if !checked { t.node_group[node] = g.to_u16() }
+            if !checked { node_group[node] = g + 1 }
         }
     }
-    let n: u64 = 0
-    for node in 0..nodes {
-        let own: Vec<u16> = [f.1 for f in found if f.0 == node]
-        for kind in 0..cn.KINDS {
-            t.check_from[node * cn.KINDS + kind] = n.to_u16()
-            for c in own {
-                let bit = 1u64 << (c >> 9).to_u64()
-                if cn.CAN_PASS[kind] & bit == 0 { continue }
-                let certain = cn.ALWAYS_PASSES[kind] & bit != 0
-                t.checks[n] = c | (if certain { 1u16 << 15 } else { 0 })
-                n = n + 1
-                if certain { break }
-            }
-        }
-    }
-    for i in nodes * cn.KINDS..10753 { t.check_from[i] = n.to_u16() }
+    assert texts.len() <= cn.MAX_NODES
     let pairs = cn.read_pairs(names, conflicts)
     let postfix_pairs = cn.read_pairs(names, conflicts_postfix)
-    cn.place_groups(mut t, names.len(), pairs, postfix_pairs)
-    for g in 0..names.len() {
-        t.overrides[g] = 1u64 << (t.place[g] % 64).to_u64()
-        t.overrides_postfix[g] = t.overrides[g]
+    let place = cn.place_groups(names.len(), pairs, postfix_pairs)
+    let out: Vec<u8> = []
+    cn.pack_list(mut out, [i - parents[i] for i in 0..texts.len()])
+    cn.pack_list(mut out, node_group)
+    // How many checks each node has, then the checks, node by node.
+    cn.pack_list(mut out, counts)
+    let start: Vec<u64> = [0u64 for _ in counts]
+    for i in 1..counts.len() { start[i] = start[i - 1] + counts[i - 1] }
+    let sorted: Vec<(u64, u64, u64)> = [(0u64, 0u64, 0u64) for _ in found]
+    for f in found { sorted[start[f.0]] = f; start[f.0] = start[f.0] + 1 }
+    cn.pack_list(mut out, [f.1 for f in sorted])
+    cn.pack_list(mut out, [f.2 for f in sorted])
+    cn.pack_list(mut out, place)
+    for list in [0u64, 1] {
+        cn.pack_list(mut out, [p.0 for p in (if list == 0 { pairs } else { postfix_pairs })])
+        cn.pack_list(mut out, [p.1 for p in (if list == 0 { pairs } else { postfix_pairs })])
     }
-    for p in pairs {
-        let bit = 1u64 << (t.place[p.1] % 64).to_u64()
-        t.overrides[p.0] = t.overrides[p.0] | bit
-        t.overrides_postfix[p.0] = t.overrides_postfix[p.0] | bit
+    cn.pack_list(mut out, [cn.name_index(names, postfix_group)])
+    for t in texts {
+        let b: [u8] = t
+        for c in b { out.push(c) }
+        out.push(0)
     }
-    for p in postfix_pairs {
-        t.overrides_postfix[p.0] = t.overrides_postfix[p.0] | (1u64 << (t.place[p.1] % 64).to_u64())
+    out
+}
+
+/// A list that `pack_list` wrote: its place and length.
+@derive(Copy)
+struct cn.Packed { at: u64, len: u64 }
+
+fn cn.Packed.after(p: [u8], end: u64) -> cn.Packed { cn.Packed { at: end + 2, len: p[end].to_u64() | (p[end + 1].to_u64() << 8) } }
+
+fn cn.Packed.end(a: cn.Packed) -> u64 { a.at + a.len * 2 }
+
+fn cn.Packed.get(a: cn.Packed, p: [u8], i: u64) -> u64 { p[a.at + i].to_u64() | (p[a.at + a.len + i].to_u64() << 8) }
+
+/// Fills `t`, which is all zeros, with the rules `p`.
+pub fn cn.unpack(p: [u8], mut t: cn.Tables) {
+    let parents = cn.Packed.after(p, 0)
+    let groups = cn.Packed.after(p, parents.end())
+    let counts = cn.Packed.after(p, groups.end())
+    let ids = cn.Packed.after(p, counts.end())
+    let owners = cn.Packed.after(p, ids.end())
+    let place = cn.Packed.after(p, owners.end())
+    let from = cn.Packed.after(p, place.end())
+    let to = cn.Packed.after(p, from.end())
+    let from_postfix = cn.Packed.after(p, to.end())
+    let to_postfix = cn.Packed.after(p, from_postfix.end())
+    let last = cn.Packed.after(p, to_postfix.end())
+    t.postfix_group = last.get(p, 0).to_u16()
+    let text = last.end()
+    let found: u64 = 0
+    let n: u64 = 0
+    for node in 0..cn.MAX_NODES {
+        t.node_group[node] = cn.NO_GROUP
+        let own: u64 = 0
+        if node < parents.len {
+            let lo: u64 = 0
+            let hi: u64 = 0
+            let i: u64 = 0
+            while p[text] != 0 {
+                if i < 8 { lo = lo | (p[text].to_u64() << (i * 8)) } else { hi = hi | (p[text].to_u64() << (i * 8 - 64)) }
+                i = i + 1
+                text = text + 1
+            }
+            text = text + 1
+            if node > 0 {
+                let parent = node - parents.get(p, node)
+                let slot = cn.edge_slot(parent, lo, hi)
+                while t.slots[slot] != 0 { slot = (slot + 1) % cn.SLOTS }
+                t.slots[slot] = node.to_u16()
+                t.edges[node] = cn.Edge { lo, hi, parent }
+            }
+            if groups.get(p, node) != 0 { t.node_group[node] = (groups.get(p, node) - 1).to_u16() }
+            own = counts.get(p, node)
+        }
+        for kind in 0..cn.KINDS {
+            t.check_from[node * cn.KINDS + kind] = n.to_u16()
+            for i in found..found + own {
+                let id = ids.get(p, i)
+                if (cn.CAN_PASS[kind] >> id) & 1 == 0 { continue }
+                let certain = (cn.ALWAYS_PASSES[kind] >> id) & 1
+                t.checks[n] = ((certain << 15) | (id << 9) | owners.get(p, i)).to_u16()
+                n = n + 1
+                if certain == 1 { break }
+            }
+        }
+        found = found + own
     }
-    t.postfix_group = cn.name_index(names, postfix_group).to_u16()
+    t.check_from[cn.MAX_NODES * cn.KINDS] = n.to_u16()
+    for g in 0..512 {
+        t.place[g] = if g < place.len { place.get(p, g).to_u16() } else { cn.FREE }
+        if g < place.len { t.overrides[g] = 1u64 << (place.get(p, g) & 63) }
+    }
+    for i in 0..from.len { let g = from.get(p, i); t.overrides[g] = t.overrides[g] | (1u64 << (place.get(p, to.get(p, i)) & 63)) }
+    for g in 0..512 { t.overrides_postfix[g] = t.overrides[g] }
+    for i in 0..from_postfix.len { let g = from_postfix.get(p, i); t.overrides_postfix[g] = t.overrides_postfix[g] | (1u64 << (place.get(p, to_postfix.get(p, i)) & 63)) }
+}
+
+pub fn cn.compile(groups: str, conflicts: str, conflicts_postfix: str, postfix_group: str) -> cn.Tables {
+    let t = cn.Tables {
+        slots: [0; 8192]
+        edges: [cn.Edge { lo: 0, hi: 0, parent: 0 }; 1536]
+        node_group: [0; 1536]
+        check_from: [0; 10753]
+        checks: [0; 6144]
+        place: [0; 512]
+        overrides: [0; 512]
+        overrides_postfix: [0; 512]
+        postfix_group: 0
+    }
+    cn.unpack(cn.pack(groups, conflicts, conflicts_postfix, postfix_group), mut t)
     t
 }
 
 pub const cn.TABLES: cn.Tables = cn.compile(cn.GROUPS, cn.CONFLICTS, "font-size leading", "container-type")
+
+/// The same rules in short form, for programs that have to be small. They unpack them when they start.
+pub const cn.PACKED: [u8; 24000] = {
+    let list = cn.pack(cn.GROUPS, cn.CONFLICTS, "font-size leading", "container-type")
+    let out = [0u8; 24000]
+    for i in 0..list.len() { out[i] = list[i] }
+    out
+}
