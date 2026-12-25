@@ -7,15 +7,18 @@ namespace cn
 pub const cn.WORDS: u64 = 8
 pub const cn.MAX_GROUPS: u64 = 511
 pub const cn.NO_GROUP: u16 = 65535
-const cn.SLOTS: u64 = 4096
+const cn.SLOTS: u64 = 8192
 const cn.MAX_NODES: u64 = 1536
 
-/// One trie edge: parent node + a pattern segment of at most 16 bytes -> child node.
+/// How a node is reached: from its parent, by a pattern segment of at most 16 bytes.
 @derive(Copy)
-pub struct cn.Edge { lo: u64, hi: u64, parent: u32, child: u32 }
+pub struct cn.Edge { lo: u64, hi: u64, parent: u64 }
 
 pub struct cn.Tables {
-    edges: [cn.Edge; 4096]
+    /// Hash of an edge -> its node, or 0. Small, so that it stays in fast memory: most lookups end here,
+    /// at an empty slot, because most words are not in the rules.
+    slots: [u16; 8192]
+    edges: [cn.Edge; 1536]
     /// Group that ends exactly at a node, or NO_GROUP.
     node_group: [u16; 1536]
     /// checks[check_from[i]..check_from[i + 1]], i = node * KINDS + kind, are the node's value
@@ -36,17 +39,18 @@ pub struct cn.Tables {
 @inline(always)
 @overflow(wrap)
 pub fn cn.edge_slot(parent: u64, lo: u64, hi: u64) -> u64 {
-    ((lo ^ (hi << 5) ^ (hi >> 41) ^ (parent << 44) ^ (parent * 0x9E3779B1)) * 0xD6E8FEB86659FD93) >> 52
+    ((lo ^ (hi << 5) ^ (hi >> 41) ^ (parent << 44) ^ (parent * 0x9E3779B1)) * 0xD6E8FEB86659FD93) >> 51
 }
 
 /// Up to 8 bytes of `b[at..end]`, little endian, zero filled. Reads past `end` only inside `b`.
 @inline(always)
+@overflow(wrap)
 pub fn cn.load8(b: [u8], at: u64, end: u64) -> u64 {
-    if at >= end { return 0 }
-    let want = end - at
-    let raw: u64 = if at + 8 <= b.len() {
-        std.bytes.load_u64_le(b, at)
-    } else if b.len() >= 8 {
+    let want = if end > at { end - at } else { 0 }
+    // Without a branch on the length, which is hard to predict.
+    if at + 8 <= b.len() { return std.bytes.load_u64_le(b, at) & std.bytes.load_u64_le(cn.HEAD_MASK, 32 - std.num.min(want, 8)) }
+    if want == 0 { return 0 }
+    let raw: u64 = if b.len() >= 8 {
         std.bytes.load_u64_le(b, b.len() - 8) >> ((at + 8 - b.len()) * 8)
     } else {
         let acc: u64 = 0
@@ -61,9 +65,10 @@ pub fn cn.load8(b: [u8], at: u64, end: u64) -> u64 {
 fn cn.child(t: cn.Tables, parent: u64, lo: u64, hi: u64) -> u64 {
     let i = cn.edge_slot(parent, lo, hi)
     loop {
-        let e = t.edges[i]
-        let child = e.child.to_u64()
-        if child == 0 || ((e.lo ^ lo) | (e.hi ^ hi) | (e.parent.to_u64() ^ parent)) == 0 { return child }
+        let child = t.slots[i].to_u64()
+        if child == 0 { return 0 }
+        let e = t.edges[child]
+        if ((e.lo ^ lo) | (e.hi ^ hi) | (e.parent ^ parent)) == 0 { return child }
         i = (i + 1) % cn.SLOTS
     }
 }
@@ -134,7 +139,8 @@ fn cn.place_groups(mut t: cn.Tables, count: u64, a: Vec<(u64, u64)>, b: Vec<(u64
 
 pub fn cn.compile(groups: str, conflicts: str, conflicts_postfix: str, postfix_group: str) -> cn.Tables {
     let t = cn.Tables {
-        edges: [cn.Edge { lo: 0, hi: 0, parent: 0, child: 0 }; 4096]
+        slots: [0; 8192]
+        edges: [cn.Edge { lo: 0, hi: 0, parent: 0 }; 1536]
         node_group: [cn.NO_GROUP; 1536]
         check_from: [0; 10753]
         checks: [0; 6144]
@@ -159,6 +165,8 @@ pub fn cn.compile(groups: str, conflicts: str, conflicts_postfix: str, postfix_g
             let node: u64 = 0
             let at: u64 = 0
             let checked = false
+            // `cn.walk` has room for that many.
+            assert word.split("-").len() < 8
             while at <= b.len() {
                 let end = at
                 while end < b.len() && b[end] != '-' { end = end + 1 }
@@ -175,8 +183,9 @@ pub fn cn.compile(groups: str, conflicts: str, conflicts_postfix: str, postfix_g
                         nodes = nodes + 1
                         assert nodes <= cn.MAX_NODES
                         let slot = cn.edge_slot(node, lo, hi)
-                        while t.edges[slot].child != 0 { slot = (slot + 1) % cn.SLOTS }
-                        t.edges[slot] = cn.Edge { lo, hi, parent: node.to_u32(), child: next.to_u32() }
+                        while t.slots[slot] != 0 { slot = (slot + 1) % cn.SLOTS }
+                        t.slots[slot] = next.to_u16()
+                        t.edges[next] = cn.Edge { lo, hi, parent: node }
                     }
                     node = next
                 }

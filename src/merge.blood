@@ -7,9 +7,13 @@ const cn.PROPERTY: u16 = 65534
 /// whose cores share a cache and compete for it.
 const cn.MEMO_BITS: u64 = 16
 const cn.WORKER_MEMO_BITS: u64 = 11
-const cn.LONG_BITS: u64 = 11
+const cn.SMALL_MEMO_BITS: u64 = 8
+const cn.LONG_BITS: u64 = 13
 const cn.WORKER_LONG_BITS: u64 = 8
-const cn.PREFIXES: u64 = 4096
+/// Remembered classes over 64 bytes, at most, and the longest one.
+const cn.LONGEST: u64 = 4096
+const cn.LONGEST_CLASS: u64 = 256
+const cn.PREFIXES: u64 = 8192
 const cn.KNOWN: u64 = 32768
 const cn.MAX_CONTEXTS: u64 = 8192
 /// Longest text handled in one batch. Offsets inside a batch fit in 16 bits.
@@ -18,14 +22,22 @@ const cn.BATCH: u64 = 4096
 const cn.FREE: u16 = 511
 /// Longest list, with its line break, that `merge_with` copies to a fixed buffer.
 const cn.LINE: u64 = 512
-/// Marks a `[property:value]` class, whose group is its property name.
-const cn.IS_PROPERTY: u64 = 1u64 << 63
-const cn.AT_BITS: u64 = cn.IS_PROPERTY | ((1u64 << 48) - 1)
+/// For hashes: the top bits of a product depend on all bits.
+const cn.MULTIPLY: u64 = 0x9E3779B97F4A7C15
+/// The bits of a remembered `at` that are not the text length.
+const cn.AT_BITS: u64 = (1u64 << 48) - 1
 
 /// 32 bytes of 0xFF, then 32 of 0: loading at 32 - n gives a mask for the first n bytes.
 const cn.HEAD_MASK: [u8; 64] = {
     let out = [0u8; 64]
     for i in 0..32 { out[i] = 255 }
+    out
+}
+
+/// At n + 8: a mask for the first 8 bytes of a class of n bytes; at n: for its next 8.
+const cn.CLASS_MASK: [u64; 25] = {
+    let out = [0u64; 25]
+    for i in 9..25 { out[i] = if i >= 16 { std.u64.MAX } else { (1u64 << ((i - 8) * 8)) - 1 } }
     out
 }
 
@@ -53,8 +65,42 @@ struct cn.Seen { stamp: u64, bits: u64 }
 @derive(Copy)
 struct cn.Long { head: cn.Memo, tail: cn.Memo }
 
+/// Numbers for texts: an open table, whose size is a power of two, over one buffer that holds all the texts.
+struct cn.Names { text: std.bytes.Bytes, slots: Vec<cn.Name>, count: u64 }
+
+/// `at` is where its text is: start << 32 | length. An empty slot has hash 0.
+@derive(Copy)
+struct cn.Name { hash: u64, at: u64, id: u64 }
+
+fn cn.Names.new() -> cn.Names { cn.Names { text: std.bytes.Bytes.new(), slots: std.Vec.filled<cn.Name>(16, cn.Name { hash: 0, at: 0, id: 0 }), count: 0 } }
+
+/// The number of `key`, or `next`, which becomes its number, when it is new.
+fn cn.Names.id(mut a: cn.Names, key: [u8], next: u64) -> u64 {
+    let hash = cn.list_hash(key)
+    let last = a.slots.len() - 1
+    let i = hash & last
+    while a.slots[i].hash != 0 {
+        let e = a.slots[i]
+        if e.hash == hash && e.at & 0xFFFFFFFF == key.len() && std.bytes.eq(a.text.view_range(e.at >> 32, (e.at >> 32) + key.len()), key) { return e.id }
+        i = (i + 1) & last
+    }
+    a.slots[i] = cn.Name { hash, at: (a.text.len() << 32) | key.len(), id: next }
+    a.text.push_bytes(key)
+    a.count = a.count + 1
+    if a.count * 2 > a.slots.len() {
+        let old = std.mem.replace(mut a.slots, std.Vec.filled<cn.Name>(4 * (last + 1), cn.Name { hash: 0, at: 0, id: 0 }))
+        for e in old {
+            if e.hash == 0 { continue }
+            let k = e.hash & (a.slots.len() - 1)
+            while a.slots[k].hash != 0 { k = (k + 1) & (a.slots.len() - 1) }
+            a.slots[k] = e
+        }
+    }
+    next
+}
+
 /// Reusable working memory. One `Merger` per thread; after warm-up, merging does not allocate.
-/// Its size is bounded: 65536 remembered classes (3 MB) and about 8192 variant combinations.
+/// Its size is bounded: about 78000 remembered classes (5 MB) and 8192 variant combinations.
 pub struct cn.Merger {
     /// Class text -> Info.
     memo: Vec<cn.Memo>
@@ -62,6 +108,9 @@ pub struct cn.Merger {
     memo_shift: u64
     long: Vec<cn.Long>
     long_shift: u64
+    /// Classes over 64 bytes: text -> place in `longest_infos`.
+    longest: cn.Names
+    longest_infos: Vec<cn.Info>
     /// Variant text such as `md:hover:` -> context (in `mask`).
     prefixes: Vec<cn.Memo>
     /// Classes of the current batch: line << 32 | start << 16 | end, and their parse results.
@@ -78,51 +127,69 @@ pub struct cn.Merger {
     /// WORDS entries per variant context. Context 0 is "no variants".
     seen: Vec<cn.Seen>
     epoch: u64
-    contexts: Map<Vec<u8>, u64>
+    contexts: cn.Names
     key: Vec<u8>
-    /// `[property:value]` classes of the batch: (stamp, context, start, end) of the name.
-    props: Vec<(u64, u64, u64, u64)>
     parts: Vec<(u64, u64)>
-    /// Where `parse` found the last property name.
-    prop: (u64, u64)
     text: std.bytes.Bytes
     line: Vec<u8>
     /// Whether the context numbers in a pool's `known` table are valid for this merger.
     linked: bool
     context_limit: u64
+    /// How often it forgot everything.
+    age: u64
 }
 
 pub fn cn.Merger.new() -> cn.Merger { cn.Merger.sized(cn.MEMO_BITS, cn.LONG_BITS) }
 
 fn cn.Merger.sized(bits: u64, long_bits: u64) -> cn.Merger {
+    let m = cn.Merger.small(bits, long_bits)
+    m.add_batch()
+    m
+}
+
+/// A merger that must `grow` before it merges a batch.
+fn cn.Merger.small(bits: u64, long_bits: u64) -> cn.Merger {
     let none = cn.Memo { a: 0, b: 0, c: 0, d: 0, at: 0, mask: 0 }
     let m = cn.Merger {
-        memo: std.Vec.filled<cn.Memo>(1u64 << bits, none), memo_shift: 64 - bits, long_shift: 64 - long_bits, long: std.Vec.filled<cn.Long>(1u64 << long_bits, cn.Long { head: none, tail: none })
+        memo: std.Vec.filled<cn.Memo>(1u64 << bits, none), memo_shift: 64 - bits, long_shift: 64 - long_bits, long: std.Vec.filled<cn.Long>(1u64 << long_bits, cn.Long { head: none, tail: none }), longest: cn.Names.new(), longest_infos: []
         prefixes: std.Vec.filled<cn.Memo>(cn.PREFIXES, none)
         classes: std.Vec.filled<u64>(cn.BATCH + 2, 0)
-        stops: std.Vec.filled<u64>(cn.BATCH + 66, 0)
-        infos: std.Vec.filled<cn.Info>(cn.BATCH + 2, cn.Info { at: 0, mask: 0 }), noted: std.Vec.filled<u64>(cn.BATCH + 2, 0)
-        edits: std.Vec.filled<u64>(2 * cn.BATCH + 4, 0), edit_count: 0, seen: [], epoch: 0, contexts: Map.new<Vec<u8>, u64>()
-        key: [], props: [], parts: [], prop: (0, 0), text: std.bytes.Bytes.new(), line: std.Vec.filled<u8>(cn.LINE + 64, 0)
-        linked: false, context_limit: cn.MAX_CONTEXTS
+        infos: std.Vec.filled<cn.Info>(cn.BATCH + 2, cn.Info { at: 0, mask: 0 })
+        stops: [], noted: [], edits: [], edit_count: 0, seen: [], epoch: 0, contexts: cn.Names.new()
+        key: [], parts: [], text: std.bytes.Bytes.new(), line: std.Vec.filled<u8>(cn.LINE + 64, 0)
+        linked: false, context_limit: cn.MAX_CONTEXTS, age: 0
     }
     m.reset_contexts()
     m
 }
 
+fn cn.Merger.add_batch(mut m: cn.Merger) {
+    m.stops = std.Vec.filled<u64>(cn.BATCH + 66, 0)
+    m.noted = std.Vec.filled<u64>(cn.BATCH + 2, 0)
+    m.edits = std.Vec.filled<u64>(2 * cn.BATCH + 4, 0)
+}
+
+/// Full size for a `small` merger. What it knew comes back by itself.
+fn cn.Merger.grow(mut m: cn.Merger) {
+    if !m.stops.is_empty() { return }
+    m.add_batch()
+    m.memo = std.Vec.filled<cn.Memo>(1u64 << cn.MEMO_BITS, cn.Memo { a: 0, b: 0, c: 0, d: 0, at: 0, mask: 0 })
+    m.memo_shift = 64 - cn.MEMO_BITS
+}
+
 /// A merger without remembered classes: quick to make, for one-off merges through `merge_long`.
 fn cn.Merger.light() -> cn.Merger {
     let m = cn.Merger {
-        memo: [], memo_shift: 0, long_shift: 0, long: [], prefixes: [], classes: [], stops: [], infos: [], noted: [], edits: [], edit_count: 0
-        seen: [], epoch: 0, contexts: Map.new<Vec<u8>, u64>(), key: [], props: [], parts: [], prop: (0, 0)
-        text: std.bytes.Bytes.new(), line: [], linked: false, context_limit: cn.MAX_CONTEXTS
+        memo: [], memo_shift: 0, long_shift: 0, long: [], longest: cn.Names.new(), longest_infos: [], prefixes: [], classes: [], stops: [], infos: [], noted: [], edits: [], edit_count: 0
+        seen: [], epoch: 0, contexts: cn.Names.new(), key: [], parts: []
+        text: std.bytes.Bytes.new(), line: [], linked: false, context_limit: cn.MAX_CONTEXTS, age: 0
     }
     m.reset_contexts()
     m
 }
 
 fn cn.Merger.reset_contexts(mut m: cn.Merger) {
-    m.contexts = Map.new<Vec<u8>, u64>()
+    m.contexts = cn.Names.new()
     m.seen.clear()
     m.epoch = 1
     for _ in 0..cn.WORDS { m.seen.push(cn.Seen { stamp: 0, bits: 0 }) }
@@ -131,11 +198,14 @@ fn cn.Merger.reset_contexts(mut m: cn.Merger) {
 @cold
 fn cn.Merger.forget(mut m: cn.Merger) {
     m.reset_contexts()
+    m.age = m.age + 1
     m.linked = false
     m.context_limit = cn.MAX_CONTEXTS
-    for i in 0..m.memo.len() { m.memo[i].at = 0 }
+    for i in 0..m.memo.len() { m.memo[i].a = 0; m.memo[i].at = 0 }
     for i in 0..cn.PREFIXES { m.prefixes[i].at = 0 }
     for i in 0..m.long.len() { m.long[i].tail.at = 0 }
+    m.longest = cn.Names.new()
+    m.longest_infos.clear()
 }
 
 /// Bytes of white space at `i` (JavaScript's `\s`), or 0.
@@ -159,9 +229,10 @@ fn cn.wide_space(b: [u8], i: u64) -> u64 {
     if hit { 3 } else { 0 }
 }
 
-/// Class group of `b[from..end]`, a class without variants and `!`.
+/// Class group of `b[from..end]`, a class without variants and `!`. `b` must have 16 more bytes.
 pub fn cn.group_of(t: cn.Tables, b: [u8], from: u64, end: u64) -> u16 {
-    if from >= end { return cn.NO_GROUP }
+    // Nothing after the variants: a custom rule may take any value.
+    if from >= end { return cn.value_group(t, 0, b, from, end) }
     if b[from] == '[' && b[end - 1] == ']' {
         for i in from + 1..end - 1 {
             if b[i] == ':' { return if i > from + 1 { cn.PROPERTY } else { cn.NO_GROUP } }
@@ -169,50 +240,53 @@ pub fn cn.group_of(t: cn.Tables, b: [u8], from: u64, end: u64) -> u16 {
         return cn.NO_GROUP
     }
     let at = if b[from] == '-' { from + 1 } else { from }
-    cn.walk(t, b, 0, at, end)
+    cn.walk(t, b, at, end)
 }
 
-/// Index of the first '-' among the 8 bytes of `x`, or 8.
-@inline(always)
+/// Follows exact segments from the root, then tries value checks from the deepest node back up.
+/// `b` must have 16 more bytes.
 @overflow(wrap)
-fn cn.dash_in(x: u64) -> u64 {
-    let y = x ^ 0x2D2D2D2D2D2D2D2D
-    let z = (y - 0x0101010101010101) & ~y & 0x8080808080808080
-    z.trailing_zeros() >> 3
+fn cn.walk(t: cn.Tables, b: [u8], from: u64, end: u64) -> u16 {
+    // The nodes on the way, each with the place after it: node << 32 | place.
+    let path = [0u64; 8]
+    let depth: u64 = 0
+    let node: u64 = 0
+    let at = from
+    loop {
+        path[depth & 7] = (node << 32) | at
+        depth = depth + 1
+        let dashes = (std.simd.u8x16.load(b, at) == std.simd.u8x16.splat('-')).bitmask().to_u64()
+        // Length of the segment, up to 16. No pattern segment is over 16 bytes; at exactly 16 a longer one could look equal.
+        let n = std.num.min((dashes | 65536).trailing_zeros(), end - at)
+        if n == 16 && at + n != end && b[at + n] != '-' { break }
+        let next = cn.child(t, node, std.bytes.load_u64_le(b, at) & cn.CLASS_MASK[n + 8], std.bytes.load_u64_le(b, at + 8) & cn.CLASS_MASK[n])
+        if next == 0 { break }
+        if at + n == end {
+            if t.node_group[next] != cn.NO_GROUP { return t.node_group[next] }
+            break
+        }
+        node = next
+        at = at + n + 1
+    }
+    while depth > 0 {
+        depth = depth - 1
+        let g = cn.value_group(t, path[depth & 7] >> 32, b, path[depth & 7] & 0xFFFFFFFF, end)
+        if g != cn.NO_GROUP { return g }
+    }
+    cn.NO_GROUP
 }
 
-/// The first `n` bytes of `x`, n < 9.
-@inline(always)
-fn cn.head(x: u64, n: u64) -> u64 { if n >= 8 { x } else { x & ((1u64 << (n * 8)) - 1) } }
-
-/// Follows exact segments from `node`, then tries value checks from the deepest node back up.
-fn cn.walk(t: cn.Tables, b: [u8], node: u64, at: u64, end: u64) -> u16 {
-    let lo = cn.load8(b, at, end)
-    let hi: u64 = 0
-    let dash = at + cn.dash_in(lo)
-    if dash == at + 8 {
-        hi = cn.load8(b, at + 8, end)
-        dash = at + 8 + cn.dash_in(hi)
-        hi = cn.head(hi, dash - at - 8)
-    } else {
-        lo = cn.head(lo, dash - at)
-    }
-    // No pattern segment is over 16 bytes; at exactly 16 a longer one could look equal.
-    if dash > end { dash = end }
-    if dash - at < 16 || dash == end || b[dash] == '-' {
-        let next = cn.child(t, node, lo, hi)
-        if next != 0 {
-            let g = if dash == end { t.node_group[next] } else { cn.walk(t, b, next, dash + 1, end) }
-            if g != cn.NO_GROUP { return g }
-        }
-    }
-    let v = b[at..end]
-    let kind = cn.kind(v)
+/// The group that `node` gives to the value `b[at..end]`.
+@inline
+fn cn.value_group(t: cn.Tables, node: u64, b: [u8], at: u64, end: u64) -> u16 {
+    if t.check_from[node * cn.KINDS] == t.check_from[node * cn.KINDS + cn.KINDS] { return cn.NO_GROUP }
+    let kind = cn.kind(b, at, end)
     let i = t.check_from[node * cn.KINDS + kind].to_u64()
     let last = t.check_from[node * cn.KINDS + kind + 1].to_u64()
     if i == last { return cn.NO_GROUP }
     // Most values are settled by their kind.
     if t.checks[i] >> 15 == 1 { return t.checks[i] & 511 }
+    let v = b[at..end]
     let shape = if kind == 4 { 1u64 } else if kind == 5 { 2 } else { 0 }
     let label = if shape == 0 { 0 } else { cn.content(v) }
     while i < last {
@@ -239,9 +313,25 @@ fn cn.is_order_sensitive(p: [u8]) -> bool {
     }
 }
 
+/// Does the same as the loop in `context`, whose time grows with the square of the number of variants.
+@cold
+fn cn.sort_many(mut parts: Vec<(u64, u64)>, b: [u8]) {
+    let i: u64 = 0
+    while i < parts.len() {
+        let end = i
+        while end < parts.len() && !cn.is_order_sensitive(b[parts[end].0..parts[end].1]) { end = end + 1 }
+        let run = parts.items.slice_mut(i, end)
+        std.slice.sort_by(mut run, { x, y => std.bytes.cmp(b[x.0..x.1], b[y.0..y.1]) })
+        i = end + 1
+    }
+}
+
 /// Context index for the variants in `m.parts`, adding it on first use.
 fn cn.context(mut m: cn.Merger, b: [u8], important: bool) -> u64 {
     // Sort runs of variants whose order does not change the selector.
+    if m.parts.is_empty() && !important { return 0 }
+    let sorted = m.parts.len() <= 64
+    if !sorted { cn.sort_many(mut m.parts, b) }
     let i: u64 = 0
     while m.parts.len() > 1 && i < m.parts.len() {
         let p = m.parts[i]
@@ -252,10 +342,18 @@ fn cn.context(mut m: cn.Merger, b: [u8], important: bool) -> u64 {
                 if cn.is_order_sensitive(b[q.0..q.1]) || std.bytes.cmp(b[q.0..q.1], b[p.0..p.1]) != std.Ordering.Greater { break }
                 m.parts[j] = q
                 j = j - 1
+                sorted = false
             }
             m.parts[j] = p
         }
         i = i + 1
+    }
+    if sorted && !important {
+        // The text as it is.
+        let key = b[m.parts[0].0..m.parts[m.parts.len() - 1].1]
+        if key.is_empty() { return 0 }
+        let next = m.seen.len() / cn.WORDS
+        return cn.add_words(mut m, m.contexts.id(key, next))
     }
     m.key.clear()
     for k in 0..m.parts.len() {
@@ -264,89 +362,202 @@ fn cn.context(mut m: cn.Merger, b: [u8], important: bool) -> u64 {
         for c in b[p.0..p.1] { m.key.push(c) }
     }
     if important { m.key.push('!') }
-    if m.key.is_empty() { return 0 }
-    if m.contexts.get_cloned(m.key) is .Some(c) { return c }
-    let c = m.seen.len() / cn.WORDS
-    m.contexts.insert(m.key.clone(), c)
-    for _ in 0..cn.WORDS { m.seen.push(cn.Seen { stamp: 0, bits: 0 }) }
-    c
+    cn.key_context(mut m)
 }
 
-/// Bit i is set when `b[from + i]` may be SPECIAL, for i < 32.
+/// The context whose text is in `m.key`.
+fn cn.key_context(mut m: cn.Merger) -> u64 {
+    let next = m.seen.len() / cn.WORDS
+    cn.add_words(mut m, m.contexts.id(m.key, next))
+}
+
+/// `info`, of a class without variants, after variants with context `ctx`.
 @inline(always)
-fn cn.specials(b: [u8], from: u64) -> u64 {
-    let v = std.simd.u8x32.load(b, from)
-    let m = (v == std.simd.u8x32.splat(':')) | (v == std.simd.u8x32.splat('/')) | (v == std.simd.u8x32.splat('"'))
-        | ((v >= std.simd.u8x32.splat('\'')) & (v <= std.simd.u8x32.splat(')')))
-        | ((v >= std.simd.u8x32.splat('[')) & (v <= std.simd.u8x32.splat(']')))
-    m.bitmask().to_u64()
+fn cn.within(mut m: cn.Merger, ctx: u64, info: cn.Info) -> cn.Info {
+    if info.at < 512 || ctx == 0 { return cn.Info { at: (ctx << 9) | info.at, mask: info.mask } }
+    cn.property_within(mut m, ctx, info)
 }
 
-/// Full parse of the class `b[from..end]`. With `memo`, the part after the variants may come from
-/// memory; without it, `m.prop` is always set for `[property:value]` classes.
+/// A property after variants: a context for the two contexts. No text of variants has a space.
 @inline(never)
-fn cn.parse(mut m: cn.Merger, t: cn.Tables, known: [cn.Memo], b: [u8], from: u64, end: u64, memo: bool) -> cn.Info {
-    let quick = end - from <= 64 && from + 64 <= b.len()
-    let marks: u64 = if !quick { 0 } else if end - from <= 32 { cn.specials(b, from) } else { cn.specials(b, from) | (cn.specials(b, from + 32) << 32) }
-    // A plain name such as `bg-card`: no variants, suffix, brackets or `!`.
-    if quick && end > from && marks & cn.head_bits(end - from) == 0 && b[from] != '!' && b[end - 1] != '!' {
-        let g = cn.walk(t, b, 0, if b[from] == '-' { from + 1 } else { from }, end).to_u64()
-        if g == cn.NO_GROUP.to_u64() { return cn.Info { at: cn.FREE.to_u64(), mask: 0 } }
-        return cn.Info { at: t.place[g].to_u64(), mask: t.overrides[g] }
+fn cn.property_within(mut m: cn.Merger, ctx: u64, info: cn.Info) -> cn.Info {
+    m.key.clear()
+    m.key.push(' ')
+    m.key.push('!')
+    for x in [ctx, info.at >> 9] { for i in 0..3 { m.key.push(((x >> (8 * i)) & 255).to_u8()) } }
+    cn.Info { at: cn.key_context(mut m) << 9, mask: info.mask }
+}
+
+/// Makes room in `seen` for context `id` if it is new.
+fn cn.add_words(mut m: cn.Merger, id: u64) -> u64 {
+    if id == m.seen.len() / cn.WORDS { for _ in 0..cn.WORDS { m.seen.push(cn.Seen { stamp: 0, bits: 0 }) } }
+    id
+}
+
+/// Where the class text `b[from..from + 64]` has its marks. `ok` is false when only a byte by byte look
+/// can tell what is inside of brackets: quotes, or a backslash. `plain` when all marks are colons.
+@derive(Copy)
+struct cn.Marks { ok: bool, plain: bool, colons: u64, slashes: u64 }
+
+/// Per half of a byte, what marks it could be a part of: 1 is a colon. Both halves together tell.
+const cn.LOW_HALF: [u8; 16] = [0, 0, 4, 0, 0, 0, 0, 4, 4, 4, 1, 2, 2, 2, 0, 4]
+const cn.HIGH_HALF: [u8; 16] = [0, 0, 4, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// The ':' and '/' of a class of `n` bytes, at most 64, that are outside of brackets.
+@inline(always)
+@overflow(wrap)
+fn cn.marks(b: [u8], from: u64, n: u64) -> cn.Marks {
+    if n > 32 { return cn.all_marks(b, from, n) }
+    // Most classes have no marks, or only colons.
+    let colons: u64 = 0
+    let others: u64 = 0
+    let low = std.simd.u8x16.load(cn.LOW_HALF, 0)
+    let high = std.simd.u8x16.load(cn.HIGH_HALF, 0)
+    let i: u64 = 0
+    while i < n {
+        let v = std.simd.u8x16.load(b, from + i)
+        let t = std.simd.u8x16.swizzle(low, v & std.simd.u8x16.splat(15)) & std.simd.u8x16.swizzle(high, v >> std.simd.u8x16.splat(4))
+        colons = colons | ((t == std.simd.u8x16.splat(1)).bitmask().to_u64() << i)
+        others = others | ((t > std.simd.u8x16.splat(1)).bitmask().to_u64() << i)
+        i = i + 16
     }
-    m.parts.clear()
-    let base = from
-    let slash: u64 = 0
+    let own = cn.head_bits(n)
+    if others & own == 0 { return cn.Marks { ok: true, plain: true, colons: colons & own, slashes: 0 } }
+    cn.all_marks(b, from, n)
+}
+
+@inline(never)
+@overflow(wrap)
+fn cn.all_marks(b: [u8], from: u64, n: u64) -> cn.Marks {
+    let v = std.simd.u8x64.load(b, from)
+    let own = cn.head_bits(n)
+    let odd = ((v == std.simd.u8x64.splat('"')) | (v == std.simd.u8x64.splat('\'')) | (v == std.simd.u8x64.splat('\\'))).bitmask() & own
+    let open = (v == std.simd.u8x64.splat('[')).bitmask() & own
+    let close = (v == std.simd.u8x64.splat(']')).bitmask() & own
+    let open2 = (v == std.simd.u8x64.splat('(')).bitmask() & own
+    let close2 = (v == std.simd.u8x64.splat(')')).bitmask() & own
+    let colons = (v == std.simd.u8x64.splat(':')).bitmask() & own
+    let slashes = (v == std.simd.u8x64.splat('/')).bitmask() & own
+    // When each '[' has its ']' before the next '[', this sets the bits from each one up to its ']'.
+    let inside = close - open
+    let inside2 = close2 - open2
+    let nested = (open & ~inside) | (close & inside) | (open2 & ~inside2) | (close2 & inside2)
+    let brackets = open | close | open2 | close2
+    if nested == 0 && close >= open && close2 >= open2 {
+        let outside = ~(inside | inside2)
+        return cn.Marks { ok: odd == 0, plain: brackets | slashes | odd == 0, colons: colons & outside, slashes: slashes & outside }
+    }
+    // One mark after the other.
+    let out = cn.Marks { ok: odd == 0, plain: false, colons: 0, slashes: 0 }
     let square: i64 = 0
     let round: i64 = 0
-    let i = from
-    while i < end {
-        if quick {
-            let rest = marks >> (i - from)
-            if rest == 0 { break }
-            i = i + rest.trailing_zeros()
-            if i >= end { break }
+    let rest = brackets | colons | slashes
+    while rest != 0 {
+        let x = rest & (0 - rest)
+        rest = rest ^ x
+        if (colons | slashes) & x != 0 {
+            if square == 0 && round == 0 { out.colons = out.colons | (colons & x); out.slashes = out.slashes | (slashes & x) }
+        } else if open & x != 0 { square = square + 1 }
+        else if close & x != 0 { square = square - 1 }
+        else if open2 & x != 0 { round = round + 1 }
+        else { round = round - 1 }
+    }
+    out
+}
+
+/// What the plain name `b[from..end]` means.
+@inline(always)
+fn cn.name(t: cn.Tables, b: [u8], from: u64, end: u64) -> cn.Info {
+    let g = cn.walk(t, b, if b[from] == '-' { from + 1 } else { from }, end).to_u64()
+    if g == cn.NO_GROUP.to_u64() { return cn.Info { at: cn.FREE.to_u64(), mask: 0 } }
+    cn.Info { at: t.place[g].to_u64(), mask: t.overrides[g] }
+}
+
+/// Full parse of the class `b[from..end]`. With `memo`, the part after the variants may come from memory.
+@inline(never)
+fn cn.parse(mut m: cn.Merger, t: cn.Tables, known: [cn.Memo], b: [u8], from: u64, end: u64, memo: bool) -> cn.Info {
+    if end + 64 > b.len() {
+        // A copy with room to read.
+        let n = end - from
+        if n >= 32 && n + 64 <= m.line.len() {
+            let line = std.mem.take(mut m.line)
+            let room = line.items.slice_mut(0, line.len())
+            let i: u64 = 0
+            while i < n {
+                let at = std.num.min(i, n - 32)
+                std.simd.u8x32.store(std.simd.u8x32.load(b, from + at), mut room, at)
+                i = i + 32
+            }
+            let info = cn.parse(mut m, t, known, line, 0, n, memo)
+            m.line = move line
+            return info
         }
-        let c = b[i]
-        if cn.SPECIAL[c.to_u64()] == 0 {
-            i = i + 1
-            continue
-        }
-        if square == 0 && round == 0 {
-            if c == ':' {
-                m.parts.push((base, i))
-                base = i + 1
+        let copy = std.bytes.Bytes.with_capacity(end - from + 64)
+        copy.push_bytes(b[from..end])
+        copy.push_bytes([0u8; 64])
+        return cn.parse(mut m, t, known, copy.view_of(), 0, end - from, memo)
+    }
+    let k = if end - from <= 64 { cn.marks(b, from, end - from) } else { cn.Marks { ok: false, plain: false, colons: 0, slashes: 0 } }
+    cn.parse_marked(mut m, t, known, b, from, end, memo, k)
+}
+
+/// `parse` for a class with the marks `k`. `b` must have 64 more bytes.
+@inline(never)
+fn cn.parse_marked(mut m: cn.Merger, t: cn.Tables, known: [cn.Memo], b: [u8], from: u64, end: u64, memo: bool, k: cn.Marks) -> cn.Info {
+    // A plain name such as `bg-card`: no variants, suffix, brackets or `!`.
+    if k.plain && k.colons == 0 && end > from && b[from] != '!' && b[end - 1] != '!' { return cn.name(t, b, from, end) }
+    let base = from
+    let slash: u64 = 0
+    if k.ok {
+        base = from + 64 - k.colons.leading_zeros()
+        if k.slashes != 0 { slash = from + 63 - k.slashes.leading_zeros() }
+    } else {
+        m.parts.clear()
+        let square: i64 = 0
+        let round: i64 = 0
+        let i = from
+        while i < end {
+            let c = b[i]
+            if cn.SPECIAL[c.to_u64()] == 0 {
                 i = i + 1
                 continue
             }
-            if c == '/' {
-                slash = i
-                i = i + 1
-                continue
+            if square == 0 && round == 0 {
+                if c == ':' {
+                    m.parts.push((base, i))
+                    base = i + 1
+                    i = i + 1
+                    continue
+                }
+                if c == '/' {
+                    slash = i
+                    i = i + 1
+                    continue
+                }
             }
-        }
-        if c == '[' { square = square + 1 }
-        else if c == ']' { square = square - 1 }
-        else if c == '(' { round = round + 1 }
-        else if c == ')' { round = round - 1 }
-        else if c == '\\' { i = i + 1 }
-        else if c == '"' || c == '\'' {
+            if c == '[' { square = square + 1 }
+            else if c == ']' { square = square - 1 }
+            else if c == '(' { round = round + 1 }
+            else if c == ')' { round = round - 1 }
+            else if c == '\\' { i = i + 1 }
+            else if c == '"' || c == '\'' {
+                i = i + 1
+                while i < end {
+                    if b[i] == '\\' { i = i + 1 } else if b[i] == c { break }
+                    i = i + 1
+                }
+            }
             i = i + 1
-            while i < end {
-                if b[i] == '\\' { i = i + 1 } else if b[i] == c { break }
-                i = i + 1
-            }
         }
-        i = i + 1
     }
     let lead = base < end && b[base] == '!'
     let tail = base < end && b[end - 1] == '!'
     // `hover:` alone has nothing left to look up, and empty text would match an unused memo entry.
     if memo && base > from && base < end && !lead && !tail && base + 32 <= b.len() && end - base <= 32 {
         // Resolve the variants first: looking up the rest may parse it, which reuses m.parts.
-        let ctx = cn.prefix_context(mut m, b, from, base, false)
+        let ctx = cn.prefix_context(mut m, b, from, base, false, k)
         let info = cn.lookup(mut m, t, known, b, base, end)
-        return cn.Info { at: info.at | (ctx << 9), mask: info.mask }
+        return cn.within(mut m, ctx, info)
     }
     let has_slash = slash > base && slash > from
     let lo = if lead && !tail { base + 1 } else { base }
@@ -368,40 +579,65 @@ fn cn.parse(mut m: cn.Merger, t: cn.Tables, known: [cn.Memo], b: [u8], from: u64
         g = cn.group_of(t, b, lo, hi)
     }
     if g == cn.NO_GROUP { return cn.Info { at: cn.FREE.to_u64(), mask: 0 } }
-    let ctx = if base == from && !lead && !tail { 0 } else { cn.prefix_context(mut m, b, from, base, lead || tail) }
+    let ctx = if base == from && !lead && !tail { 0 } else { cn.prefix_context(mut m, b, from, base, lead || tail, k) }
     if g == cn.PROPERTY {
-        let e = lo + 1
-        while b[e] != ':' { e = e + 1 }
-        m.prop = (lo + 1, e)
-        return cn.Info { at: cn.IS_PROPERTY | (ctx << 9) | cn.FREE.to_u64(), mask: 0 }
+        // Each property is a group that only overrides itself: the first one of a context of its own.
+        m.key.clear()
+        m.key.push(' ')
+        m.key.push(' ')
+        let i = lo + 1
+        while b[i] != ':' { m.key.push(b[i]); i = i + 1 }
+        return cn.within(mut m, ctx, cn.Info { at: cn.key_context(mut m) << 9, mask: 1 })
     }
     let i = g.to_u64()
     cn.Info { at: (ctx << 9) | t.place[i].to_u64(), mask: if postfix { t.overrides_postfix[i] } else { t.overrides[i] } }
 }
 
-/// `context` for the variant text `b[from..base]`, from memory when possible.
+/// `context` for the variant text `b[from..base]`, from memory when possible. When `k.ok`, `k.colons` tells
+/// where its variants end; else they are in `m.parts`.
 @inline
-fn cn.prefix_context(mut m: cn.Merger, b: [u8], from: u64, base: u64, important: bool) -> u64 {
+fn cn.prefix_context(mut m: cn.Merger, b: [u8], from: u64, base: u64, important: bool, k: cn.Marks) -> u64 {
     let n = base - from
-    if n > 32 || m.prefixes.is_empty() { return cn.context(mut m, b, important) }
-    let a0 = cn.load8(b, from, base)
-    let a1 = cn.load8(b, from + 8, base)
-    let a2 = cn.load8(b, from + 16, base)
-    let a3 = cn.load8(b, from + 24, base)
+    // Twice the length, plus 1 if the class is important.
     let len = n * 2 + (if important { 1 } else { 0 })
-    let slot = ((cn.memo_hash(a0, a1, a2, a3) >> 48) ^ len) % cn.PREFIXES
-    let e = m.prefixes[slot]
-    if ((e.a ^ a0) | (e.b ^ a1) | (e.c ^ a2) | (e.d ^ a3) | (e.at ^ len)) == 0 { return e.mask }
-    let info = cn.context(mut m, b, important)
-    m.prefixes[slot] = cn.Memo { a: a0, b: a1, c: a2, d: a3, at: len, mask: info }
-    info
+    let quick = n <= 32 && !m.prefixes.is_empty()
+    let e = if quick { cn.head_words(b, from, n, len) } else { cn.Memo { a: 0, b: 0, c: 0, d: 0, at: len, mask: 0 } }
+    let slot = ((cn.memo_hash(e.a, e.b, e.c, e.d) >> 48) ^ len) % cn.PREFIXES
+    if quick {
+        let p = m.prefixes[slot]
+        if ((e.a ^ p.a) | (e.b ^ p.b) | (e.c ^ p.c) | (e.d ^ p.d) | (e.at ^ p.at)) == 0 { return p.mask }
+    }
+    if k.ok {
+        m.parts.clear()
+        let start = from
+        let rest = k.colons
+        while rest != 0 {
+            let at = from + rest.trailing_zeros()
+            m.parts.push((start, at))
+            start = at + 1
+            rest = rest & (rest - 1)
+        }
+    }
+    let context = cn.context(mut m, b, important)
+    if quick { m.prefixes[slot] = cn.Memo { a: e.a, b: e.b, c: e.c, d: e.d, at: len, mask: context } }
+    context
+}
+
+/// The `n` bytes at `from`, at most 32, with zeros after them. `b` must have 32 bytes there.
+@inline(always)
+fn cn.head_words(b: [u8], from: u64, n: u64, at: u64) -> cn.Memo {
+    let w = b[from..from + 32]
+    let k = cn.HEAD_MASK[32 - n..64 - n]
+    cn.Memo {
+        a: std.bytes.load_u64_le(w, 0) & std.bytes.load_u64_le(k, 0), b: std.bytes.load_u64_le(w, 8) & std.bytes.load_u64_le(k, 8)
+        c: std.bytes.load_u64_le(w, 16) & std.bytes.load_u64_le(k, 16), d: std.bytes.load_u64_le(w, 24) & std.bytes.load_u64_le(k, 24), at, mask: 0
+    }
 }
 
 @inline(always)
 @overflow(wrap)
 fn cn.memo_hash(a: u64, b: u64, c: u64, d: u64) -> u64 {
-    let h = ((a ^ (c >> 7)) * 0x9E3779B97F4A7C15) ^ ((b ^ (d << 9)) * 0xD6E8FEB86659FD93) ^ (c * 0xA24BAED4963EE407) ^ d
-    ((h ^ (h >> 29)) * 0xBF58476D1CE4E5B9)
+    (a ^ b.rotate_right(29) ^ c.rotate_right(23) ^ d.rotate_right(41)) * cn.MULTIPLY
 }
 
 /// Parse result for the class `b[from..end]`, from memory when possible.
@@ -428,19 +664,46 @@ fn cn.lookup(mut m: cn.Merger, t: cn.Tables, known: [cn.Memo], b: [u8], from: u6
     if ((e.a ^ a0) | (e.b ^ a1) | (e.c ^ a2) | (e.d ^ a3) | (((e.at >> 48) & 63) ^ n)) == 0 {
         return cn.Info { at: e.at & cn.AT_BITS, mask: e.mask }
     }
+    // A second place, which it shares with the classes of the neighbor. From there it moves to the first.
+    let f = m.memo[slot ^ 1]
+    if ((f.a ^ a0) | (f.b ^ a1) | (f.c ^ a2) | (f.d ^ a3) | (((f.at >> 48) & 63) ^ n)) == 0 {
+        m.memo[slot ^ 1] = e
+        m.memo[slot] = f
+        return cn.Info { at: f.at & cn.AT_BITS, mask: f.mask }
+    }
     let info = cn.parse(mut m, t, known, b, from, end, true)
-    m.memo[slot] = cn.Memo { a: a0, b: a1, c: a2, d: a3, at: info.at | (n << 48), mask: info.mask }
+    // Most new classes do not come back soon: they must not push out the ones that do.
+    m.memo[if e.a == 0 { slot } else { slot ^ 1 }] = cn.Memo { a: a0, b: a1, c: a2, d: a3, at: info.at | (n << 48), mask: info.mask }
     info
 }
 
-/// `lookup` for a class over 32 bytes; up to 64 it may come from memory.
+/// `lookup` for a class over 32 bytes.
 @inline(never)
 fn cn.lookup_long(mut m: cn.Merger, t: cn.Tables, known: [cn.Memo], b: [u8], from: u64, end: u64) -> cn.Info {
     let n = end - from
-    if n > 64 || from + 64 > b.len() || m.long.is_empty() { return cn.parse(mut m, t, known, b, from, end, true) }
-    // The first 32 bytes, and the last 32, which overlap them: with the length, that is all of it.
-    let w = b[from..from + 32]
-    let v = b[end - 32..end]
+    if n > cn.LONGEST_CLASS || m.long.is_empty() { return cn.parse(mut m, t, known, b, from, end, true) }
+    if n > 64 {
+        if m.longest_infos.len() == cn.LONGEST { m.longest = cn.Names.new(); m.longest_infos.clear() }
+        let next = m.longest_infos.len()
+        let id = m.longest.id(b[from..end], next)
+        // In one go: the part after the variants must not come here too.
+        if id == next { m.longest_infos.push(cn.parse(mut m, t, known, b, from, end, false)) }
+        return m.longest_infos[id]
+    }
+    let k = cn.find_long(m, b[from..end])
+    if k.1 { let e = m.long[k.0]; return cn.Info { at: e.head.at, mask: e.head.mask } }
+    let info = cn.parse(mut m, t, known, b, from, end, true)
+    cn.keep_long(mut m, k.0, b[from..end], info)
+    info
+}
+
+/// The place in `long` of a class of 33 to 64 bytes, and whether it is there.
+@inline(always)
+fn cn.find_long(m: cn.Merger, class: [u8]) -> (u64, bool) {
+    // The first 32 bytes, and the last 32, which may overlap them: with the length, that is all of it.
+    let n = class.len()
+    let w = class[0..32]
+    let v = class[n - 32..n]
     let a = std.bytes.load_u64_le(w, 0)
     let c = std.bytes.load_u64_le(w, 8)
     let d = std.bytes.load_u64_le(w, 16)
@@ -451,22 +714,21 @@ fn cn.lookup_long(mut m: cn.Merger, t: cn.Tables, known: [cn.Memo], b: [u8], fro
     let i = std.bytes.load_u64_le(v, 24)
     let slot = cn.memo_hash(a ^ (f >> 3), c ^ (g >> 5), d ^ (h << 7), e ^ (i << 3) ^ n) >> m.long_shift
     let o = m.long[slot]
-    if ((o.head.a ^ a) | (o.head.b ^ c) | (o.head.c ^ d) | (o.head.d ^ e) | (o.tail.a ^ f) | (o.tail.b ^ g) | (o.tail.c ^ h) | (o.tail.d ^ i) | (o.tail.at ^ n)) == 0 {
-        return cn.Info { at: o.head.at, mask: o.head.mask }
-    }
-    let info = cn.parse(mut m, t, known, b, from, end, true)
-    m.long[slot] = cn.Long {
-        head: cn.Memo { a, b: c, c: d, d: e, at: info.at, mask: info.mask }
-        tail: cn.Memo { a: f, b: g, c: h, d: i, at: n, mask: 0 }
-    }
-    info
+    (slot, ((o.head.a ^ a) | (o.head.b ^ c) | (o.head.c ^ d) | (o.head.d ^ e) | (o.tail.a ^ f) | (o.tail.b ^ g) | (o.tail.c ^ h) | (o.tail.d ^ i) | (o.tail.at ^ n)) == 0)
 }
 
-/// All ones when `x` is 0, else 0. Written as arithmetic so that it never becomes a branch:
-/// these tests follow the input text and would be mispredicted all the time.
+@inline(always)
+fn cn.keep_long(mut m: cn.Merger, slot: u64, class: [u8], info: cn.Info) {
+    let n = class.len()
+    m.long[slot] = cn.Long { head: cn.head_words(class, 0, 32, info.at), tail: cn.head_words(class, n - 32, 32, n) }
+    m.long[slot].head.mask = info.mask
+}
+
+/// All ones when `x` is 0, else 0. This must never become a branch: these tests follow the input text
+/// and would be mispredicted all the time. Hence arithmetic, and a black box, or the compiler finds out.
 @inline(always)
 @overflow(wrap)
-fn cn.if_zero(x: u64) -> u64 { ((x | (0 - x)) >> 63) - 1 }
+fn cn.if_zero(x: u64) -> u64 { (((x | (0 - x)) >> 63) - 1).black_box() }
 
 /// Pass 1: writes the offsets of all spaces and line breaks of `b[..size]` to `m.stops`. Returns
 /// how many, or none when the text has other white space or, unless `trusted`, any byte that could
@@ -584,13 +846,13 @@ fn cn.resolve(mut m: cn.Merger, t: cn.Tables, b: [u8], count: u64, size: u64) {
         let r = classes[k]
         let info = infos[k]
         let stamp = epoch + (r >> 32)
-        let slot = (info.at & cn.AT_BITS & ~cn.IS_PROPERTY) >> 6
+        let slot = info.at >> 6
         let e = seen[slot]
         let bits = e.bits & cn.if_zero(e.stamp ^ stamp)
         seen[slot] = cn.Seen { stamp, bits: bits | info.mask }
         let gap = 1 + cn.if_zero(next ^ ((r & 0xFFFF) + 1))
         list[noted] = k
-        noted = noted + (((bits >> (info.at & 63)) & 1) | (info.at >> 63) | gap)
+        noted = noted + (((bits >> (info.at & 63)) & 1) | gap)
         next = (r >> 16) & 0xFFFF
     }
     let first = next
@@ -626,11 +888,10 @@ fn cn.resolve_line(mut m: cn.Merger, t: cn.Tables, b: [u8], lo: u64, hi: u64, af
         let end = r & 0xFFFF
         let info = m.infos[k]
         let stamp = m.epoch + (r >> 32)
-        let slot = (info.at & cn.AT_BITS & ~cn.IS_PROPERTY) >> 6
+        let slot = info.at >> 6
         let e = m.seen[slot]
         let bits = e.bits & cn.if_zero(e.stamp ^ stamp)
         let dropped = (bits >> (info.at & 63)) & 1
-        if info.at >= cn.IS_PROPERTY && cn.property_seen(mut m, t, b, from, end, stamp, slot) { dropped = 1 }
         // Only kept classes override others.
         m.seen[slot] = cn.Seen { stamp, bits: bits | (info.mask & (dropped - 1)) }
         // The last class of a line always stays, so a dropped one has `next` on its line.
@@ -651,17 +912,6 @@ fn cn.edit_gap(mut m: cn.Merger, b: [u8], from: u64, to: u64, after_class: bool)
     m.edit_count = m.edit_count + 1
 }
 
-@cold
-fn cn.property_seen(mut m: cn.Merger, t: cn.Tables, b: [u8], from: u64, end: u64, stamp: u64, ctx: u64) -> bool {
-    let _ = cn.parse(mut m, t, [], b, from, end, false)
-    let name = m.prop
-    for p in m.props {
-        if p.0 == stamp && p.1 == ctx && std.bytes.eq(b[p.2..p.3], b[name.0..name.1]) { return true }
-    }
-    m.props.push((stamp, ctx, name.0, name.1))
-    false
-}
-
 /// Merges the lines `b[..size]`, which end with a line break and leave 64 readable bytes after
 /// them. Returns false, writing nothing, when the text first needs `normalize`.
 fn cn.merge_batch(mut m: cn.Merger, t: cn.Tables, known: [cn.Memo], b: [u8], size: u64, trusted: bool, mut out: std.bytes.Bytes) -> bool {
@@ -670,7 +920,6 @@ fn cn.merge_batch(mut m: cn.Merger, t: cn.Tables, known: [cn.Memo], b: [u8], siz
     if m.seen.len() > m.context_limit * cn.WORDS { m.forget() }
     let classes = cn.look_up_all(mut m, t, known[..if m.linked { known.len() } else { 0 }], b, count)
     m.edit_count = 0
-    m.props.clear()
     cn.resolve(mut m, t, b, classes, size)
     m.epoch = m.epoch + size + 1
     // Few places need an edit, so most of the batch goes over in long runs.
@@ -707,7 +956,6 @@ fn cn.normalize(src: [u8], lines: bool, mut text: std.bytes.Bytes) {
 /// One class list, class by class: for one-off merges and for lists too long for a batch.
 fn cn.merge_long(mut m: cn.Merger, t: cn.Tables, src: [u8], mut out: std.bytes.Bytes) {
     if m.seen.len() > m.context_limit * cn.WORDS { m.forget() }
-    m.props.clear()
     m.epoch = m.epoch + 1
     let found: Vec<(u64, u64)> = []
     let start: u64 = 0
@@ -725,11 +973,9 @@ fn cn.merge_long(mut m: cn.Merger, t: cn.Tables, src: [u8], mut out: std.bytes.B
         let r = found[found.len() - 1]
         found.truncate(found.len() - 1)
         let info = cn.parse(mut m, t, [], src, r.0, r.1, false)
-        let slot = (info.at & ~cn.IS_PROPERTY) >> 6
+        let slot = info.at >> 6
         let bits = if m.seen[slot].stamp == m.epoch { m.seen[slot].bits } else { 0 }
-        let dropped = (bits >> (info.at & 63)) & 1 == 1
-        if info.at >= cn.IS_PROPERTY { dropped = cn.property_seen(mut m, t, src, r.0, r.1, m.epoch, slot) }
-        if dropped { continue }
+        if (bits >> (info.at & 63)) & 1 == 1 { continue }
         m.seen[slot] = cn.Seen { stamp: m.epoch, bits: bits | info.mask }
         kept.push(r)
     }
@@ -799,13 +1045,13 @@ fn cn.is_clean(mut m: cn.Merger, t: cn.Tables, b: [u8], n: u64) -> bool {
 fn cn.clashes(mut m: cn.Merger, t: cn.Tables, b: [u8], from: u64, end: u64, stamp: u64) -> u64 {
     if from == end { return 1 }
     let info = cn.lookup(mut m, t, [], b, from, end)
-    let slot = (info.at & cn.AT_BITS & ~cn.IS_PROPERTY) >> 6
+    let slot = info.at >> 6
     let len = m.seen.len()
     let seen = m.seen.items.slice_mut(0, len)
     let e = seen[slot]
     let bits = e.bits & cn.if_zero(e.stamp ^ stamp)
     seen[slot] = cn.Seen { stamp, bits: bits | info.mask }
-    ((bits >> (info.at & 63)) & 1) | (info.at >> 63)
+    (bits >> (info.at & 63)) & 1
 }
 
 /// Merges the class list `classes` with `t`'s rules and appends the result to `out`.
@@ -929,7 +1175,7 @@ pub fn cn.Pool.learn(mut p: cn.Pool, src: [u8]) {
         if teacher.seen.len() >= cn.KNOWN * cn.WORDS { break }
         word.clear()
         word.push_bytes(src[f.1..f.2])
-        word.push_bytes([0u8; 32])
+        word.push_bytes([0u8; 64])
         let w: [u8] = word.view_of()
         let n = f.2 - f.1
         let a = std.bytes.load_u64_le(w, 0)

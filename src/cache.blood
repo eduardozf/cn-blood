@@ -1,0 +1,1422 @@
+// Remembers whole class lists, as JavaScript's `cn` does. A list that comes back is recognized by its
+// text, or, when the program holds a `cn.List` for it, without reading the text at all.
+namespace cn
+
+/// Recent lists live in one buffer of this size; when it is full, the cache starts over.
+const cn.ROOM: u64 = 1u64 << 24
+/// Places for recent lists: at most, and at first. A table that is small while few lists repeat stays in fast memory.
+const cn.RECENT: u64 = 1u64 << 17
+const cn.FEW_RECENT: u64 = 1u64 << 13
+/// Lists whose hash has none of these bits are watched. They are above the ones for the place in `recent`.
+const cn.SAMPLE: u32 = 0x7E0000
+/// That many of them must come back before `recent` grows.
+const cn.CROWDED: u64 = 4
+/// Longest list, in bytes, that is remembered.
+const cn.KEEP: u64 = 4000
+/// Places in `twos` and in `threes`, as a power of two.
+const cn.JOIN_BITS: u64 = 16
+const cn.JOINS: u64 = 1u64 << cn.JOIN_BITS
+/// Places in a table that grows, once something is in it.
+const cn.FEW: u64 = 1024
+/// Size of `room`: a list that starts before ROOM ends in it, and has 4128 bytes to read after each byte of it.
+const cn.ROOM_END: u64 = cn.ROOM + 8192
+/// How many of the last calls `order` holds.
+const cn.CALLS: u64 = 1u64 << 16
+/// After this many wrong guesses with hardly a right one between them, no guesses for so many calls.
+const cn.TRY: u64 = 64
+const cn.REST: u64 = 4096
+
+/// A class list held by a `Cache`, for as long as the cache lives. Cheap to copy.
+@derive(Copy)
+pub struct cn.List {
+    /// Where its result is among the kept ones: length << 32 | start.
+    priv at: u64
+}
+
+/// No classes: `cache.join(BASE, if active { ACTIVE } else { cn.NONE })`.
+pub const cn.NONE: cn.List = cn.List { at: 0 }
+
+/// A class of up to 16 bytes, with zeros after it, and what it means as in `cn.Info`.
+@derive(Copy)
+struct cn.Short { a: u64, b: u64, at: u64, mask: u64 }
+const cn.SHORT_BITS: u64 = 16
+/// Places in `quick`.
+const cn.QUICK: u64 = 1u64 << 16
+/// Room in `marks` for all contexts, as a power of two. One list can add up to KEEP / 2 of them, so MAX_CONTEXTS must be
+/// more than that.
+const cn.MARKS: u64 = 2 * cn.MAX_CONTEXTS * cn.WORDS
+
+/// A list and the text it came from: length << 32 | start in `texts`, or 0 when that is the result itself. `join`
+/// starts from the text, because a class dropped in one part can matter there.
+@derive(Copy)
+struct cn.Source { list: cn.List, text: u64 }
+
+/// Joins that were made: where the results of the parts start, and the list of all. All zero in an empty place, which
+/// also says that nothing joined with nothing is nothing.
+@derive(Copy)
+struct cn.Two { ab: u64, all: cn.List }
+/// `spare` makes the size a power of two, which is quicker to look in.
+@derive(Copy)
+struct cn.Three { ab: u64, c: u64, all: cn.List, spare: u64 }
+const cn.NO_JOIN: cn.Three = cn.Three { ab: 0, c: 0, all: cn.NONE, spare: 0 }
+
+/// `stored` is a list in `room`: the top bits of its hash, then its place / 16, or 0. `once` is the hash of
+/// a list that came lately and belongs here too, but is not stored yet.
+@derive(Copy)
+struct cn.Recent { stored: u32, once: u32 }
+/// The bits of `stored` that are the place.
+const cn.PLACE: u32 = 0xFFFFF
+
+pub struct cn.Cache {
+    /// Small until a list needs the general path: the classes of all others are in the tables below.
+    m: cn.Merger
+    /// Classes of up to 16 bytes, which most are, and the `age` of `m` they belong to.
+    short: Vec<cn.Short>
+    /// Classes of 17 to 32 bytes.
+    medium: Vec<cn.Memo>
+    age: u64
+    /// Groups overridden in the list being merged, laid out like `seen` in `m`; from an older list unless the
+    /// stamp is the current one. Empty until the first conflict.
+    marks: Vec<cn.Seen>
+    stamp: u64
+    /// Classes to cut from it: start << 32 | end.
+    cuts: Vec<u64>
+    /// One class, with zeros after it.
+    line: Vec<u8>
+    /// Lists that came twice: `sizes_of` its parts, a call for it in `order`, place of the result and its length (32 bits
+    /// each), text, and the result if that differs. The one at 0 is the empty list. There is a space on both sides of
+    /// the text (the first is the last byte before it), so that parts can be compared with it one by one.
+    room: Vec<u8>
+    used: u64
+    /// Only the first `places` are in use.
+    recent: Vec<cn.Recent>
+    places: u64
+    count: u64
+    /// Hashes of some lists that came lately, and how many of them came back although `recent` had lost them.
+    watched: Vec<u32>
+    back: u64
+    /// Programs make the same calls in the same order. These are the last ones, `calls` so far: the place in
+    /// `room` of each list. The next one is expected to be what it was `ago` calls ago.
+    order: Box<[u32; 65536]>
+    calls: u64
+    ago: u64
+    /// Wrong guesses to go until we look how many were right since call `mark`; above TRY, we do not guess.
+    left: u64
+    mark: u64
+    /// Result of a merge that went through the general path.
+    out: std.bytes.Bytes
+    /// The parts of a call as one text, when that was not the expected one.
+    whole: Vec<u8>
+    /// Results of the lists with a `cn.List`, one after the other. The first byte is unused.
+    kept: Vec<u8>
+    /// Those lists, in the same order and after an unused first one, and the texts of those that merging changed.
+    sources: Vec<cn.Source>
+    texts: Vec<u8>
+    /// Text -> its list: the upper half of its hash, then its place in `sources`.
+    lists: Vec<u64>
+    /// Joins of two and of three, for a quick look in one place only. Empty until the first join.
+    twos: Vec<cn.Two>
+    threes: Vec<cn.Three>
+    /// The joins that found their place there taken. It grows, so that no join is ever made again.
+    more: Vec<cn.Three>
+    more_count: u64
+    /// Lookups that needed `more`.
+    late: u64
+    /// A few bits of the hash of what is at the same place of `medium`, or 0. Small, so a look at them is quicker, and
+    /// a new class rarely needs more. A wrong one costs time, no more.
+    tags: Vec<u8>
+    /// Where calls in parts may be in `room`: a first look that needs no hash of all the text. As `stored` in `recent`.
+    quick: Vec<u32>
+}
+
+/// Quick: all of it is zero, which is memory that the system hands out when it is first used.
+pub fn cn.Cache.new() -> cn.Cache {
+    cn.Cache {
+        m: cn.Merger.small(cn.SMALL_MEMO_BITS, cn.LONG_BITS), age: 0
+        short: std.Vec.filled<cn.Short>(1u64 << cn.SHORT_BITS, cn.Short { a: 0, b: 0, at: 0, mask: 0 })
+        medium: std.Vec.filled<cn.Memo>(1u64 << cn.MEMO_BITS, cn.Memo { a: 0, b: 0, c: 0, d: 0, at: 0, mask: 0 }), tags: std.Vec.filled<u8>(1u64 << cn.MEMO_BITS, 0)
+        marks: [], stamp: 0
+        cuts: std.Vec.filled<u64>(cn.KEEP, 0), line: std.Vec.filled<u8>(192, 0)
+        room: std.Vec.filled<u8>(cn.ROOM_END, 0), used: 16
+        order: Box.new([0u32; 65536]), calls: 0, ago: 1, left: cn.TRY, mark: 0
+        recent: std.Vec.filled<cn.Recent>(cn.RECENT, cn.Recent { stored: 0, once: 0 }), places: cn.FEW_RECENT, count: 0, watched: std.Vec.filled<u32>(1024, 0), back: 0, quick: std.Vec.filled<u32>(cn.QUICK, 0)
+        out: std.bytes.Bytes.new(), whole: [], kept: [0u8], sources: [cn.Source { list: cn.NONE, text: 0 }], texts: [], lists: [0u64]
+        twos: [], threes: [], more: [cn.NO_JOIN], more_count: 0, late: 0
+    }
+}
+
+/// Where the classes in the first 64 bytes of `b[..size]` end, as bits: at each space, and at `size` when that is
+/// before 64. Also whether there may be other white space there, or more than one space in a row, or one at an end
+/// of the list. `b` has at least 16 bytes.
+@inline(always)
+@overflow(wrap)
+fn cn.first_ends(b: [u8], size: u64) -> (u64, bool) {
+    if size >= 64 {
+        let t = cn.spaces(std.simd.u8x64.load(b, 0))
+        return (t.0, t.1 || t.0 & ((t.0 << 1) | 1) != 0)
+    }
+    // Four pieces of 16 bytes that overlap as needed: no branch on the length.
+    let q = (size >> 5) << 4
+    let x = std.simd.u8x16.load(b, 0)
+    let y = std.simd.u8x16.load(b, q)
+    let z = std.simd.u8x16.load(b, size - 16 - q)
+    let w = std.simd.u8x16.load(b, size - 16)
+    let s = std.simd.u8x16.splat(32)
+    let end = std.simd.u8x16.splat(0xC2)
+    let spaces = (x == s).bitmask().to_u64() | ((y == s).bitmask().to_u64() << q) | ((z == s).bitmask().to_u64() << (size - 16 - q)) | ((w == s).bitmask().to_u64() << (size - 16))
+    let odd = (x < s) | (x >= end) | (y < s) | (y >= end) | (z < s) | (z >= end) | (w < s) | (w >= end)
+    let ends = spaces | (1u64 << size)
+    (ends, odd.bitmask().to_u64() | (ends & ((ends << 1) | 1)) != 0)
+}
+
+@inline(always)
+fn cn.spaces(v: simd<u8, 64>) -> (u64, bool) {
+    let s = std.simd.u8x64.splat(32)
+    ((v == s).bitmask(), ((v < s) | (v >= std.simd.u8x64.splat(0xC2))).bitmask() != 0)
+}
+
+/// The 8 bytes at `at`; what is past the end of the text, which ends 8 bytes after `last`, is of no use.
+@inline(always)
+@overflow(wrap)
+fn cn.eight(b: [u8], at: u64, last: u64) -> u64 {
+    let p = std.num.min(at, last)
+    std.bytes.load_u64_le(b, p) >> (((at - p) * 8) & 63)
+}
+
+@inline(always)
+@overflow(wrap)
+fn cn.mix(h: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, i: u64) -> u64 {
+    (h ^ (h >> 32)) * 0xA24BAED4963EE407 + (a ^ e.rotate_right(29)) * 0x9E3779B97F4A7C15 + (b ^ f.rotate_right(29)) * 0xD6E8FEB86659FD93
+        + (c ^ g.rotate_right(29)) * 0xBF58476D1CE4E5B9 + (d ^ i.rotate_right(29)) * 0xA24BAED4963EE407
+}
+
+@inline(always)
+fn cn.mix_block(h: u64, w: [u8]) -> u64 {
+    cn.mix(h, std.bytes.load_u64_le(w, 0), std.bytes.load_u64_le(w, 8), std.bytes.load_u64_le(w, 16), std.bytes.load_u64_le(w, 24)
+        std.bytes.load_u64_le(w, 32), std.bytes.load_u64_le(w, 40), std.bytes.load_u64_le(w, 48), std.bytes.load_u64_le(w, 56))
+}
+
+/// The bytes of a list of up to 15, in two words.
+@inline(always)
+fn cn.few(b: [u8]) -> (u64, u64) {
+    let n = b.len()
+    if n >= 8 { return (std.bytes.load_u64_le(b, 0), std.bytes.load_u64_le(b, n - 8)) }
+    if n >= 4 { return (std.bytes.load_u32_le(b, 0).to_u64(), std.bytes.load_u32_le(b, n - 4).to_u64()) }
+    if n == 0 { return (0, 0) }
+    (b[0].to_u64(), b[n / 2].to_u64() << 8 | b[n - 1].to_u64())
+}
+
+/// Hash of a list. Its upper half is never 0.
+@inline(always)
+@overflow(wrap)
+fn cn.list_hash(b: [u8]) -> u64 {
+    let n = b.len()
+    let h = n * 0x9E3779B97F4A7C15
+    if n >= 64 {
+        let i: u64 = 0
+        while i + 64 < n { h = cn.mix_block(h, b[i..i + 64]); i = i + 64 }
+        h = cn.mix_block(h, b[n - 64..n])
+    } else if n >= 16 {
+        // Four pieces of 16 bytes that overlap as needed: no branch on the length.
+        let q = std.num.min(16, n - 16)
+        let w = b[0..16]
+        let x = b[q..q + 16]
+        let y = b[n - 16 - q..n - q]
+        let z = b[n - 16..n]
+        h = cn.mix(h, std.bytes.load_u64_le(w, 0), std.bytes.load_u64_le(w, 8), std.bytes.load_u64_le(x, 0), std.bytes.load_u64_le(x, 8)
+            std.bytes.load_u64_le(y, 0), std.bytes.load_u64_le(y, 8), std.bytes.load_u64_le(z, 0), std.bytes.load_u64_le(z, 8))
+    } else {
+        let t = cn.few(b)
+        h = cn.mix(h, t.0, t.1, 0, 0, 0, 0, 0, 0)
+    }
+    (h ^ (h >> 31)) | (1u64 << 63)
+}
+
+/// `list_hash` in 32 bits, and quicker for long lists. The top bit is set.
+@inline(always)
+@overflow(wrap)
+fn cn.short_hash(b: [u8]) -> u32 {
+    let n = b.len()
+    if n < 64 { return (cn.list_hash(b) >> 32).to_u32() }
+    let p = std.simd.u32x8.load(b, n - 64)
+    let q = std.simd.u32x8.load(b, n - 32)
+    let i: u64 = 0
+    loop {
+        p = p + (p << std.simd.u32x8.splat(5)) + std.simd.u32x8.load(b, i)
+        q = q + (q << std.simd.u32x8.splat(5)) + std.simd.u32x8.load(b, i + 32)
+        i = i + 64
+        if i + 64 >= n { break }
+    }
+    let by = std.simd.u32x8.splat(15)
+    let sum = std.simd.u32x8.reduce_add((p ^ (p >> by)) * std.simd.u32x8.from_array(cn.ODD_P) + (q ^ (q >> by)) * std.simd.u32x8.from_array(cn.ODD_Q))
+    let h = (sum.to_u64() ^ (n << 32)) * 0x9E3779B97F4A7C15
+    (h >> 32).to_u32() | 0x80000000
+}
+
+const cn.ODD_P: [u32; 8] = [0x9E3779B1, 0x85EBCA77, 0xC2B2AE3D, 0x27D4EB2F, 0x165667B1, 0xD6E8FEB9, 0xA24BAED5, 0xBF58476D]
+const cn.ODD_Q: [u32; 8] = [0x94D049BB, 0xFF51AFD7, 0xC4CEB9FF, 0x4CF5AD43, 0x38495AB5, 0xE6546B65, 0x7ED558CD, 0x1B873593]
+
+/// Merges `classes`. The result lasts until the next call; it is `classes` itself when that stays as it is.
+@inline(always)
+pub fn cn.Cache.merge(mut c: cn.Cache, classes: [u8]) -> [u8] {
+    // Decided here, at the caller: inside `merge_one` this slows down the calls that are the expected ones.
+    if c.ago == 0 { cn.merge_one_slow(mut c, classes) } else { cn.merge_one(mut c, classes) }
+}
+
+/// `merge` while we guess.
+@inline(never)
+fn cn.merge_one(mut c: cn.Cache, classes: [u8]) -> [u8] {
+    // First try the list that came next the last time: that needs no hash. Its text is still compared in full.
+    let e = cn.next(mut c)
+    if cn.is_at(e, classes) { return cn.result_of(e) }
+    cn.merge_other_list(mut c, classes)
+}
+
+/// `merge` for a list which is not the one we expected, or a long one.
+@inline(never)
+@overflow(wrap)
+fn cn.merge_other_list(mut c: cn.Cache, classes: [u8]) -> [u8] {
+    c.calls = c.calls - 1
+    if classes.len() < 512 { cn.merge_short_list(mut c, classes) } else { cn.merge_long_list(mut c, classes) }
+}
+
+/// `merge` while lists come in no order, so that we do not guess. A list that came before is found without a hash of all its text; for
+/// a new one that look is a loss, so enough of those end it.
+@inline(never)
+@overflow(wrap)
+fn cn.merge_one_slow(mut c: cn.Cache, x: [u8]) -> [u8] {
+    let q = cn.sketch(x, [], [])
+    let k = q.to_u64() & (cn.QUICK - 1)
+    let e = c.quick[k]
+    if cn.is_quick(c, e, q, x.len(), x, [], []) { return cn.unexpected(mut c, (e & cn.PLACE).to_u64() << 4) }
+    let e = c.quick[k ^ 1]
+    if cn.is_quick(c, e, q, x.len(), x, [], []) { return cn.unexpected(mut c, (e & cn.PLACE).to_u64() << 4) }
+    if x.len() > cn.KEEP { return cn.merge_huge(mut c, x) }
+    let h = cn.short_hash(x)
+    let p = cn.place_of(c, [x], h)
+    if p < cn.ROOM {
+        cn.remember_quick(mut c, q, p)
+        return cn.unexpected(mut c, p)
+    }
+    if c.left > cn.TRY { c.left = c.left - 1 } else { c.ago = 1 }
+    cn.merge_rest(mut c, x, h)
+}
+
+/// `merge` for a list of less than 512 bytes, which is not the one we expected.
+@inline(always)
+@overflow(wrap)
+fn cn.merge_short_list(mut c: cn.Cache, classes: [u8]) -> [u8] {
+    let h = cn.short_hash(classes)
+    // A list that came before is nearly always in its first place. The rest is not worth slowing this down for.
+    let e = c.recent[h.to_u64() & (c.places - 1)].stored
+    if (e ^ h) & ~cn.PLACE == 0 {
+        let p = (e & cn.PLACE).to_u64() << 4
+        if cn.is_at(cn.entry(c.room, p), classes) { return cn.unexpected(mut c, p) }
+    }
+    cn.merge_rest(mut c, classes, h)
+}
+
+/// `merge` of the parts that are not empty, with spaces between them: `cache.cn([BASE, if active { "px-2" } else { "" }])`.
+/// A call that came before is recognized without joining them. The result lasts until the next call.
+@inline(always)
+pub fn cn.Cache.cn(mut c: cn.Cache, parts: [[u8]]) -> [u8] {
+    if parts.len() == 1 { return c.merge(parts[0]) }
+    if parts.len() == 2 { return cn.merge_two(mut c, parts[0], parts[1]) }
+    if parts.len() == 3 { return cn.merge_three(mut c, parts[0], parts[1], parts[2]) }
+    cn.merge_parts(mut c, parts)
+}
+
+@inline(never)
+@overflow(wrap)
+fn cn.merge_two(mut c: cn.Cache, x: [u8], y: [u8]) -> [u8] {
+    if c.ago != 0 {
+        let e = cn.next(mut c)
+        if cn.are_at(e, x, y, [], false) { return cn.result_of(e) }
+        c.calls = c.calls - 1
+    }
+    cn.merge_two_slow(mut c, x, y)
+}
+
+@inline(never)
+@overflow(wrap)
+fn cn.merge_three(mut c: cn.Cache, x: [u8], y: [u8], z: [u8]) -> [u8] {
+    if c.ago != 0 {
+        let e = cn.next(mut c)
+        if cn.are_at(e, x, y, z, false) { return cn.result_of(e) }
+        c.calls = c.calls - 1
+    }
+    cn.merge_three_slow(mut c, x, y, z)
+}
+
+/// `cn` for two parts which are not the ones expected.
+@inline(never)
+fn cn.merge_two_slow(mut c: cn.Cache, x: [u8], y: [u8]) -> [u8] { cn.merge_quick(mut c, x, y, []) }
+
+@inline(never)
+fn cn.merge_three_slow(mut c: cn.Cache, x: [u8], y: [u8], z: [u8]) -> [u8] { cn.merge_quick(mut c, x, y, z) }
+
+/// Looks for parts in their first place in `quick`, where nearly all are. Calls in no order come here, so there are few
+/// branches on the lengths: nobody can foresee those.
+@inline(always)
+@overflow(wrap)
+fn cn.merge_quick(mut c: cn.Cache, x: [u8], y: [u8], z: [u8]) -> [u8] {
+    let q = cn.sketch(x, y, z)
+    let e = c.quick[q.to_u64() & (cn.QUICK - 1)]
+    if cn.is_quick(c, e, q, cn.PARTS + x.len() + (y.len() << 10) + (z.len() << 20), x, y, z) {
+        return cn.unexpected(mut c, (e & cn.PLACE).to_u64() << 4)
+    }
+    cn.merge_slow(mut c, x, y, z, q)
+}
+
+/// Whether `e` of `quick` is the list for these parts: `q` is their sketch, `sizes` what `sizes_of` gives. Not so when
+/// one has 256 bytes or more.
+@inline(always)
+@overflow(wrap)
+fn cn.is_quick(c: cn.Cache, e: u32, q: u32, sizes: u64, x: [u8], y: [u8], z: [u8]) -> bool {
+    let entry = cn.entry(c.room, (e & cn.PLACE).to_u64() << 4)[0..8192]
+    if ((e ^ q) & ~cn.PLACE).to_u64() | (std.bytes.load_u32_le(entry, 0).to_u64() ^ sizes) != 0 { return false }
+    let i = (x.len() + std.num.min(x.len(), 1)) & 2047
+    let j = (i + y.len() + std.num.min(y.len(), 1)) & 2047
+    let d = cn.apart(x, entry[16..4144])
+    if sizes >= cn.PARTS { d = d | cn.apart(y, entry[16 + i..4144 + i]) }
+    if !z.is_empty() { d = d | cn.apart(z, entry[16 + j..4144 + j]) }
+    (d == std.simd.u8x32.splat(0)).all()
+}
+
+/// `unlike` with fewer branches on the length, for parts that come in no order.
+@inline(always)
+@overflow(wrap)
+fn cn.apart(a: [u8], b: [u8]) -> simd<u8, 32> {
+    let n = a.len()
+    if n < 16 { return cn.wide(cn.unlike_few(a, b)) }
+    if n > 64 {
+        if n > 128 { return cn.unlike_long(a, b) }
+        let i = std.num.min(64, n - 32)
+        return cn.unlike_32(a, b, 0) | cn.unlike_32(a[32..], b, 32) | cn.unlike_32(a[i..i + 32], b, i) | cn.unlike_32(a[n - 32..], b, n - 32)
+    }
+    let q = std.num.min(16, n - 16)
+    cn.wide(cn.unlike_16(a, b, 0) | cn.unlike_16(a[q..q + 16], b, q) | cn.unlike_16(a[n - 16 - q..n - q], b, n - 16 - q) | cn.unlike_16(a[n - 16..], b, n - 16))
+}
+
+/// `apart` for 129 to 255 bytes; never zero for more.
+@inline(always)
+@overflow(wrap)
+fn cn.unlike_long(a: [u8], b: [u8]) -> simd<u8, 32> {
+    let n = a.len()
+    if n >= 256 { return std.simd.u8x32.splat(1) }
+    let e = n - 32
+    let i = std.num.min(128, e)
+    let j = std.num.min(160, e)
+    let k = std.num.min(192, e)
+    cn.unlike_32(a, b, 0) | cn.unlike_32(a[32..], b, 32) | cn.unlike_32(a[64..], b, 64) | cn.unlike_32(a[96..], b, 96)
+        | cn.unlike_32(a[i..i + 32], b, i) | cn.unlike_32(a[j..j + 32], b, j) | cn.unlike_32(a[k..k + 32], b, k) | cn.unlike_32(a[e..], b, e)
+}
+
+@inline(always)
+fn cn.unlike_few(a: [u8], b: [u8]) -> simd<u8, 16> { std.simd.u8x16.splat(if cn.same_few(a, b) { 0 } else { 1 }) }
+
+/// Puts the list at `p` in its first place in `quick`, and what was there in the place next to it.
+@inline(always)
+fn cn.remember_quick(mut c: cn.Cache, h: u32, p: u64) {
+    let i = h.to_u64() & (cn.QUICK - 1)
+    if c.quick[i] != 0 { c.quick[i ^ 1] = c.quick[i] }
+    c.quick[i] = (h & ~cn.PLACE) | (p >> 4).to_u32()
+}
+
+/// A hash of parts for `quick`, with the top bit set, from their lengths and a few of their bytes: much quicker than a hash of them all.
+/// Parts that only differ elsewhere have the same one, and need `recent`.
+@inline(always)
+@overflow(wrap)
+fn cn.sketch(x: [u8], y: [u8], z: [u8]) -> u32 {
+    let h = (cn.glance(x) + cn.glance(y).rotate_right(11) + cn.glance(z).rotate_right(53) + (x.len() ^ (y.len() << 20) ^ (z.len() << 40))) * cn.MULTIPLY
+    // The best bits are the top ones: they are the place.
+    (h >> 32).to_u32().rotate_left(16) | 0x80000000
+}
+
+@inline(always)
+@overflow(wrap)
+fn cn.glance(a: [u8]) -> u64 {
+    let n = a.len()
+    if n < 8 { let t = cn.few(a); return t.0 ^ t.1.rotate_right(29) }
+    std.bytes.load_u64_le(a, 0) ^ std.bytes.load_u64_le(a, (n - 8) / 2).rotate_right(23) ^ std.bytes.load_u64_le(a, n - 8).rotate_right(41)
+}
+
+/// `merge_quick` for parts that are not in their first place in `quick`, or when one is long.
+@inline(never)
+@overflow(wrap)
+fn cn.merge_slow(mut c: cn.Cache, x: [u8], y: [u8], z: [u8], q: u32) -> [u8] {
+    let long = x.len() | y.len() | z.len() >= 512
+    if long {
+        let p = cn.guess(c)
+        if cn.are_at(cn.entry(c.room, p), x, y, z, true) { return cn.expected(mut c, p) }
+    }
+    let k = q.to_u64() & (cn.QUICK - 1)
+    for i in [k, k ^ 1] {
+        let e = c.quick[i]
+        if (e ^ q) & ~cn.PLACE != 0 { continue }
+        let p = (e & cn.PLACE).to_u64() << 4
+        let there = cn.entry(c.room, p)
+        if if long { cn.are_at(there, x, y, z, true) } else { cn.are_at(there, x, y, z, false) } { return cn.unexpected(mut c, p) }
+    }
+    let p = cn.merge_whole(mut c, [x, y, z], cn.parts_hash([x, y, z]))
+    if p < cn.ROOM { cn.remember_quick(mut c, q, p) }
+    cn.found(mut c, p)
+}
+
+/// Where the next list is in `room`, if it is the one we expect.
+@inline(always)
+@overflow(wrap)
+fn cn.guess(c: cn.Cache) -> u64 { c.order.view()[(c.calls - c.ago) & (cn.CALLS - 1)].to_u64() }
+
+/// The list we expect, already noted as a call for it: whoever finds that it is another one takes 1 from `calls`. To
+/// note it first leaves less to remember while the text is compared.
+@inline(always)
+@overflow(wrap)
+fn cn.next(mut c: cn.Cache) -> [u8] {
+    let calls = c.calls
+    let order = c.order.view_of_mut()
+    let p = order[0][(calls - c.ago) & (cn.CALLS - 1)]
+    order[0][calls & (cn.CALLS - 1)] = p
+    c.calls = calls + 1
+    cn.entry(c.room, p.to_u64())
+}
+
+/// Added to the lengths in `sizes_of`: the first for more than one part, the second when only the length of all is known.
+const cn.PARTS: u64 = 1u64 << 30
+const cn.LONG: u64 = 1u64 << 31
+
+/// The lengths of up to three parts of less than 512 bytes in one number. So one look tells that a list in `room` was
+/// stored from parts of the same lengths, and has its spaces at the same places. For other parts it is only the length
+/// of all, with a space after each.
+@inline(always)
+@overflow(wrap)
+fn cn.sizes_of(parts: [[u8]]) -> u64 {
+    let sizes: u64 = 0
+    let any: u64 = 0
+    let end: u64 = 0
+    for k in 0..parts.len() {
+        let n = parts[k].len()
+        sizes = sizes + (n << (10 * k & 63))
+        any = any | n
+        end = end + n + std.num.min(n, 1)
+    }
+    if any >= 512 || parts.len() > 3 { cn.LONG + end } else if parts.len() == 1 { any } else { cn.PARTS + sizes }
+}
+
+/// Whether a list of `room` is `x`, `y` and `z`, joined. When one has 512 bytes or more, this is only so if `long`.
+@inline(always)
+@overflow(wrap)
+fn cn.are_at(entry_: [u8], x: [u8], y: [u8], z: [u8], long: bool) -> bool {
+    let entry = entry_[0..8192]
+    let sizes = std.bytes.load_u32_le(entry, 0).to_u64()
+    if !long && sizes != cn.PARTS + x.len() + (y.len() << 10) + (z.len() << 20) { return false }
+    // Where the next part starts, after a space. The masks change nothing, but show the compiler that we stay in `room`.
+    let most: u64 = if long { 4095 } else { 2047 }
+    let i = (x.len() + std.num.min(x.len(), 1)) & most
+    let j = (i + y.len() + std.num.min(y.len(), 1)) & most
+    if long {
+        if sizes != cn.sizes_of([x, y, z]) || (entry[15 + i] ^ ' ') | (entry[15 + j] ^ ' ') != 0 { return false }
+    }
+    let d = std.simd.u8x32.splat(0)
+    if x.len() < 16 { if !cn.same_few(x, entry[16..4144]) { return false } } else { d = d | cn.unlike(x, entry[16..4144], long) }
+    if y.len() < 16 { if !cn.same_few(y, entry[16 + i..4144 + i]) { return false } } else { d = d | cn.unlike(y, entry[16 + i..4144 + i], long) }
+    if z.len() < 16 { if !cn.same_few(z, entry[16 + j..4144 + j]) { return false } } else { d = d | cn.unlike(z, entry[16 + j..4144 + j], long) }
+    (d == std.simd.u8x32.splat(0)).all()
+}
+
+/// Not all zero when `a` differs from the first `a.len()` bytes of `b`, which has 4128, or has 512 bytes or more and is
+/// not `long`.
+@inline(always)
+@overflow(wrap)
+fn cn.unlike(a: [u8], b: [u8], long: bool) -> simd<u8, 32> {
+    let n = a.len()
+    // As few bytes as can be are compared twice: loads are what takes the time.
+    if n > 64 {
+        let d = cn.unlike_32(a, b, 0) | cn.unlike_32(a[32..], b, 32)
+        if n <= 80 { return d | cn.wide(cn.unlike_16(a[n - 16..], b, n - 16)) }
+        d = d | cn.unlike_32(a[n - 32..], b, n - 32)
+        if n <= 128 {
+            let i = std.num.min(64, n - 32)
+            return d | cn.unlike_32(a[i..i + 32], b, i)
+        }
+        if !long && n >= 512 { return std.simd.u8x32.splat(1) }
+        let i: u64 = 64
+        while i + 32 < n {
+            d = d | cn.unlike_32(a[i..i + 32], b, i)
+            i = i + 32
+        }
+        return d
+    }
+    if n < 16 { return std.simd.u8x32.splat(if cn.same_few(a, b) { 0 } else { 1 }) }
+    // Four pieces of 16 bytes that overlap as needed: no branch on the length.
+    let q = std.num.min(16, n - 16)
+    cn.wide(cn.unlike_16(a, b, 0) | cn.unlike_16(a[q..q + 16], b, q) | cn.unlike_16(a[n - 16 - q..n - q], b, n - 16 - q) | cn.unlike_16(a[n - 16..], b, n - 16))
+}
+
+/// Whether `a`, of less than 16 bytes, is how `b` starts.
+@inline(always)
+fn cn.same_few(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n >= 8 { return (std.bytes.load_u64_le(a, 0) ^ std.bytes.load_u64_le(b, 0)) | (std.bytes.load_u64_le(a, n - 8) ^ std.bytes.load_u64_le(b, n - 8)) == 0 }
+    if n >= 4 { return (std.bytes.load_u32_le(a, 0) ^ std.bytes.load_u32_le(b, 0)) | (std.bytes.load_u32_le(a, n - 4) ^ std.bytes.load_u32_le(b, n - 4)) == 0 }
+    n == 0 || a[0] == b[0] && a[n / 2] == b[n / 2] && a[n - 1] == b[n - 1]
+}
+
+/// `v` and then zeros.
+@inline(always)
+fn cn.wide(v: simd<u8, 16>) -> simd<u8, 32> {
+    let a = std.simd.u8x16.to_array(v)
+    std.simd.u8x32.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+/// Not all zero when the first 16 bytes of `a` differ from those at `i` in `b`.
+@inline(always)
+fn cn.unlike_16(a: [u8], b: [u8], i: u64) -> simd<u8, 16> {
+    std.simd.u8x16.load(a, 0) ^ std.simd.u8x16.load(b[i & 4095..(i & 4095) + 16], 0)
+}
+
+/// The same for 32 bytes.
+@inline(always)
+fn cn.unlike_32(a: [u8], b: [u8], i: u64) -> simd<u8, 32> {
+    std.simd.u8x32.load(a, 0) ^ std.simd.u8x32.load(b[i & 4095..(i & 4095) + 32], 0)
+}
+
+/// `cn` for any number of parts.
+@inline(never)
+fn cn.merge_parts(mut c: cn.Cache, parts: [[u8]]) -> [u8] {
+    let p = cn.guess(c)
+    if cn.are_any_at(c.room, p, parts) { return cn.expected(mut c, p) }
+    let h = cn.parts_hash(parts)
+    p = cn.merge_whole(mut c, parts, h)
+    cn.found(mut c, p)
+}
+
+/// The result of parts for which `merge_whole` gave `p`.
+@inline(always)
+fn cn.found(mut c: cn.Cache, p: u64) -> [u8] {
+    if p < cn.ROOM { return cn.unexpected(mut c, p) }
+    if p == cn.UNCHANGED { c.whole } else { c.out.view_of() }
+}
+
+/// Hash of a list given in parts; the top bit is set. The same text in one piece or in other parts has another hash, so
+/// it is stored again, but the parts need not be joined to look for them.
+@inline(always)
+@overflow(wrap)
+fn cn.parts_hash(parts: [[u8]]) -> u32 {
+    let h: u64 = 0
+    let v = std.simd.u32x4.splat(0)
+    let turn = std.simd.u32x4.splat(0x9E3779B1)
+    for x in parts {
+        let n = x.len()
+        h = h * 0x9E3779B97F4A7C15 + n
+        if n < 16 {
+            let t = cn.few(x)
+            h = h ^ (t.0 * 0xD6E8FEB86659FD93 + t.1 * 0xA24BAED4963EE407)
+        } else if n <= 64 {
+            let q = std.num.min(16, n - 16)
+            v = v * turn + cn.mix_16(x[0..16], x[q..q + 16], x[n - 16 - q..n - q], x[n - 16..n])
+        } else {
+            let i: u64 = 0
+            while i + 64 < n {
+                let w = x[i..i + 64]
+                v = v * turn + cn.mix_16(w[0..16], w[16..32], w[32..48], w[48..64])
+                i = i + 64
+            }
+            let w = x[n - 64..n]
+            v = v * turn + cn.mix_16(w[0..16], w[16..32], w[32..48], w[48..64])
+        }
+    }
+    let sum = std.simd.u32x4.reduce_add((v ^ (v >> std.simd.u32x4.splat(15))) * std.simd.u32x4.from_array([0x85EBCA77, 0xC2B2AE3D, 0x27D4EB2F, 0x165667B1]))
+    h = (h ^ sum.to_u64()) * 0x9E3779B97F4A7C15
+    ((h ^ (h >> 29)) >> 32).to_u32() | 0x80000000
+}
+
+/// One number for each quarter of 16 bytes. The factors are odd, and so that no sum of those of equal pieces loses more
+/// than two bits.
+@inline(always)
+@overflow(wrap)
+fn cn.mix_16(a: [u8], b: [u8], c: [u8], d: [u8]) -> simd<u32, 4> {
+    std.simd.u32x4.load(a, 0) * std.simd.u32x4.splat(0xA24BAED5) + std.simd.u32x4.load(b, 0) * std.simd.u32x4.splat(0xD6E8FEB9)
+        + std.simd.u32x4.load(c, 0) * std.simd.u32x4.splat(0xBF58476D) + std.simd.u32x4.load(d, 0) * std.simd.u32x4.splat(0x94D049BB)
+}
+
+/// `are_at` for any parts.
+@inline(always)
+@overflow(wrap)
+fn cn.are_any_at(room_: Vec<u8>, p: u64, parts: [[u8]]) -> bool {
+    let room = room_.view_of()[0..cn.ROOM_END]
+    let at = p & (cn.ROOM - 16)
+    if std.bytes.load_u32_le(room, at).to_u64() != cn.sizes_of(parts) { return false }
+    at = at + 16
+    let d = std.simd.u8x32.splat(0)
+    for x in parts {
+        if x.is_empty() { continue }
+        let b = room[at..at + 4128]
+        if b[x.len() & 4095] != ' ' { return false }
+        d = d | cn.unlike(x, b, true)
+        // The mask changes nothing, as in `are_at`.
+        at = (at + x.len() + 1) & (2 * cn.ROOM - 1)
+    }
+    (d == std.simd.u8x32.splat(0)).all()
+}
+
+/// Notes a call for the list at `p`, the one expected, and gives its result.
+@inline(always)
+@overflow(wrap)
+fn cn.expected(mut c: cn.Cache, p: u64) -> [u8] {
+    let calls = c.calls
+    let r = cn.result_at(c.room, p)
+    let order = c.order.view_of_mut()
+    order[0][calls & (cn.CALLS - 1)] = p.to_u32()
+    c.calls = calls + 1
+    r
+}
+
+/// Whether a list of `room` was stored from `classes` alone, which has less than 512 bytes.
+@inline(always)
+fn cn.is_at(entry_: [u8], classes: [u8]) -> bool {
+    let entry = entry_[0..8192]
+    let n = classes.len()
+    if std.bytes.load_u32_le(entry, 0).to_u64() != n { return false }
+    // Not needed for `unlike`, but quicker for the short ones, with no time lost for the long ones.
+    if n > 64 { return (cn.unlike(classes, entry[16..4144], false) == std.simd.u8x32.splat(0)).all() }
+    if n < 16 { return cn.same_few(classes, entry[16..4144]) }
+    (cn.unlike(classes, entry[16..4144], false) == std.simd.u8x32.splat(0)).all()
+}
+
+/// The result of the list at `p` in `room`.
+@inline(always)
+fn cn.result_at(room_: Vec<u8>, p: u64) -> [u8] { cn.result_of(cn.entry(room_, p)) }
+
+/// The list at `p` in `room`: `sizes_of` its parts and so on, its text after 16 bytes, and its result.
+@inline(always)
+fn cn.entry(room_: Vec<u8>, p: u64) -> [u8] {
+    let at = p & (cn.ROOM - 16)
+    room_.view_of()[0..cn.ROOM_END][at..at + 8192]
+}
+
+/// The result of a list of `room`.
+@inline(always)
+@overflow(wrap)
+fn cn.result_of(entry_: [u8]) -> [u8] {
+    let entry = entry_[0..8192]
+    let r = std.bytes.load_u64_le(entry, 8)
+    let from = r & 4095
+    entry[from..from + ((r >> 32) & 4095)]
+}
+
+/// Gives the result of the list at `p`, which was not the one expected.
+@inline(always)
+@overflow(wrap)
+fn cn.unexpected(mut c: cn.Cache, p: u64) -> [u8] {
+    if c.left <= cn.TRY { return cn.note(mut c, p) }
+    c.left = c.left - 1
+    cn.result_at(c.room, p)
+}
+
+/// `unexpected` while we guess: notes the call. From now on we expect what followed an earlier call for the list.
+@inline(never)
+@overflow(wrap)
+fn cn.note(mut c: cn.Cache, p: u64) -> [u8] {
+    let order = c.order.view_of_mut()
+    let room = c.room.items.slice_mut(0, cn.ROOM_END)
+    let at = (p & (cn.ROOM - 16)) + 4
+    let last = std.bytes.load_u32_le(room, at).to_u64()
+    // That call may be too long ago to be in `order` still.
+    if order[0][last & (cn.CALLS - 1)].to_u64() == p {
+        c.ago = c.calls - last
+        c.left = c.left - 1
+        if c.left == 0 {
+            c.left = if c.calls - c.mark < 2 * cn.TRY { cn.TRY + cn.REST } else { cn.TRY }
+            c.mark = c.calls
+        }
+    }
+    std.bytes.store_u32_le_slice(mut room, at, (c.calls & (cn.CALLS - 1)).to_u32())
+    order[0][c.calls & (cn.CALLS - 1)] = p.to_u32()
+    c.calls = c.calls + 1
+    // Until we guess again, nothing: whoever guesses all the same gets the empty list, which hardly ever comes.
+    if c.left > cn.TRY { c.ago = 0; order[0][c.calls & (cn.CALLS - 1)] = 0 }
+    cn.result_at(c.room, p)
+}
+
+/// `merge` for a list of 512 bytes or more.
+@inline(never)
+@overflow(wrap)
+fn cn.merge_long_list(mut c: cn.Cache, classes: [u8]) -> [u8] {
+    if classes.len() > cn.KEEP { return cn.merge_huge(mut c, classes) }
+    let p = cn.guess(c)
+    if cn.are_any_at(c.room, p, [classes]) { return cn.expected(mut c, p) }
+    cn.merge_rest(mut c, classes, cn.short_hash(classes))
+}
+
+/// `merge` for a list that is not in its first place. Most of them are new, and most places are free.
+@inline(never)
+fn cn.merge_rest(mut c: cn.Cache, classes: [u8], h: u32) -> [u8] {
+    let i = h.to_u64() & (c.places - 1)
+    let e = c.recent[i]
+    if e.stored != 0 || e.once == h { return cn.search(mut c, classes, h) }
+    cn.once(mut c, i, h)
+    cn.merge_new(mut c, classes)
+}
+
+/// Notes that a list with the hash `h` came. Half of the time, the one before keeps its place, if there was one: two
+/// lists that take turns must not push each other out.
+@inline(always)
+@overflow(wrap)
+fn cn.once(mut c: cn.Cache, i: u64, h: u32) {
+    let old = c.recent[i].once
+    let keep = 0u32 - (((c.stamp * cn.MULTIPLY) >> 63).to_u32() & (old >> 31))
+    c.recent[i].once = h ^ ((h ^ old) & keep)
+    if h & cn.SAMPLE == 0 { cn.watch(mut c, h) }
+}
+
+/// Notes one in 64 of the lists that are new, or were pushed out of `recent` before they came back. If the latter
+/// happens, there are too few places.
+@cold
+fn cn.watch(mut c: cn.Cache, h: u32) {
+    if c.places == cn.RECENT { return }
+    let k = (h >> 23).to_u64() & 255 | (h.to_u64() & 3) << 8
+    if c.watched[k] != h { c.watched[k] = h; return }
+    c.back = c.back + 1
+    if c.back == cn.CROWDED { cn.start_over(mut c) }
+}
+
+@inline(never)
+fn cn.search(mut c: cn.Cache, classes: [u8], h: u32) -> [u8] {
+    let p = cn.place_of(c, [classes], h)
+    if p >= cn.ROOM { p = cn.merge_unknown(mut c, classes, cn.sizes_of([classes]), h, p) }
+    if p < cn.ROOM { return cn.unexpected(mut c, p) }
+    if p == cn.UNCHANGED { classes } else { c.out.view_of() }
+}
+
+/// Merged but not in `room`: the list stays as it is, or the result is in `out`.
+const cn.UNCHANGED: u64 = 1u64 << 63
+const cn.CHANGED: u64 = 1u64 << 62
+/// Not in `room`, plus the place for it in `recent`.
+const cn.UNKNOWN: u64 = 1u64 << 61
+
+/// Where the list that `parts` make, whose hash is `h`, is in `room`, or UNKNOWN.
+@inline(always)
+@overflow(wrap)
+fn cn.place_of(c: cn.Cache, parts: [[u8]], h: u32) -> u64 {
+    let k = h.to_u64() & (c.places - 1)
+    let e = c.recent[k].stored
+    while e != 0 {
+        if (e ^ h) & ~cn.PLACE == 0 {
+            let p = (e & cn.PLACE).to_u64() << 4
+            if cn.are_any_at(c.room, p, parts) { return p }
+        }
+        k = (k + 1) & (c.places - 1)
+        e = c.recent[k].stored
+    }
+    cn.UNKNOWN | k
+}
+
+/// `place_of` for parts. If it is UNKNOWN, joins them in `whole` and merges that.
+@inline(never)
+fn cn.merge_whole(mut c: cn.Cache, parts: [[u8]], h: u32) -> u64 {
+    let k = cn.place_of(c, parts, h)
+    if k < cn.ROOM { return k }
+    let whole: Vec<u8> = []
+    std.mem.swap(mut whole, mut c.whole)
+    whole.clear()
+    for x in parts {
+        if x.is_empty() { continue }
+        if !whole.is_empty() { whole.push(' ') }
+        whole.push_bytes(x)
+    }
+    let p = if whole.len() > cn.KEEP { let _ = cn.merge_huge(mut c, whole); cn.CHANGED } else { cn.merge_unknown(mut c, whole, cn.sizes_of(parts), h, k) }
+    std.mem.swap(mut whole, mut c.whole)
+    p
+}
+
+/// Merges a list for which `place_of` gave `k`, and returns its place if it is stored now.
+@inline(always)
+@overflow(wrap)
+fn cn.merge_unknown(mut c: cn.Cache, classes: [u8], sizes: u64, h: u32, k: u64) -> u64 {
+    let i = h.to_u64() & (c.places - 1)
+    // Only a list that comes back is worth storing.
+    if c.recent[i].once == h { return cn.store(mut c, h, k ^ cn.UNKNOWN, classes, sizes) }
+    cn.once(mut c, i, h)
+    cn.merge_apart(mut c, classes)
+}
+
+@cold
+fn cn.merge_huge(mut c: cn.Cache, classes: [u8]) -> [u8] {
+    c.m.grow()
+    c.out.clear()
+    c.m.merge_into(classes, mut c.out)
+    c.out.view_of()
+}
+
+/// `merge_new`, but returns UNCHANGED or CHANGED.
+@inline(never)
+fn cn.merge_apart(mut c: cn.Cache, classes: [u8]) -> u64 {
+    if std.bytes.eq(cn.merge_new(mut c, classes), classes) { cn.UNCHANGED } else { cn.CHANGED }
+}
+
+/// Merges a list that came once before, and stores it. Returns what `place_of` does.
+@inline(never)
+fn cn.store(mut c: cn.Cache, h: u32, k: u64, classes: [u8], sizes: u64) -> u64 {
+    let n = classes.len()
+    // Room for the list and its result, whatever its size.
+    if c.used + 3 * cn.KEEP > cn.ROOM || c.count > c.places / 2 { cn.start_over(mut c); return cn.merge_apart(mut c, classes) }
+    let at = c.used
+    let text = at + 16
+    let room = c.room.items.slice_mut(0, cn.ROOM_END)
+    let _ = std.slice.copy_bytes(mut room[text..text + n], classes)
+    room[text + n] = ' '
+    let result = text
+    let len = n
+    let end = text + n + 1
+    if cn.merge_apart(mut c, classes) == cn.CHANGED {
+        result = end
+        len = c.out.len()
+        let room = c.room.items.slice_mut(0, cn.ROOM_END)
+        let _ = std.slice.copy_bytes(mut room[end..end + len], c.out.view_range(0, len))
+        end = end + len
+    }
+    let room = c.room.items.slice_mut(0, cn.ROOM_END)
+    std.bytes.store_u64_le_slice(mut room, at, sizes)
+    std.bytes.store_u64_le_slice(mut room, at + 8, (32u64 << 56) | (len << 32) | (result - at))
+    c.recent[k].stored = (h & ~cn.PLACE) | (at >> 4).to_u32()
+    c.used = (end + 15) & ~15u64
+    c.count = c.count + 1
+    at
+}
+
+/// Forgets the recent lists, and makes room for more of them. They come back by themselves. Their text stays
+/// until it is overwritten, so the last result lasts.
+@cold
+fn cn.start_over(mut c: cn.Cache) {
+    for i in 0..cn.RECENT { c.recent[i].stored = 0 }
+    if c.count > c.places / 2 || c.back == cn.CROWDED { c.places = cn.RECENT }
+    // At the old places there will be other text, which must not be taken for a list.
+    let order = c.order.view_of_mut()
+    for i in 0..cn.CALLS { order[0][i] = 0 }
+    for i in 0..c.quick.len() { c.quick[i] = 0 }
+    c.used = 16
+    c.count = 0
+}
+
+/// Merges a list, without a look at the ones that came before.
+@inline(never)
+@overflow(wrap)
+fn cn.merge_new(mut c: cn.Cache, classes: [u8]) -> [u8] {
+    if c.m.seen.len() > c.m.context_limit * cn.WORDS { c.m.forget() }
+    if c.age != c.m.age { cn.forget_short(mut c) }
+    c.stamp = c.stamp + 1
+    let n = classes.len()
+    if n < 16 { return cn.merge_tiny(mut c, classes) }
+    let t = cn.first_ends(classes, n)
+    if t.1 { return cn.merge_other(mut c, classes) }
+    let r = cn.scan(mut c.m, mut c.short, mut c.medium, mut c.tags, mut c.line, classes, t.0, n, false)
+    if r == 0 { return classes }
+    if r == cn.AGAIN { cn.cut(mut c, classes, t.0, classes); return c.out.view_of() }
+    cn.merge_other(mut c, classes)
+}
+
+/// `merge_new` for a list of less than 16 bytes: with a copy that has room to read.
+@inline(never)
+@overflow(wrap)
+fn cn.merge_tiny(mut c: cn.Cache, classes: [u8]) -> [u8] {
+    let n = classes.len()
+    if n == 0 { return classes }
+    let copy = [0u8; 32]
+    let t = cn.tiny(classes)
+    std.simd.u32x8.store(std.simd.u32x8.from_array([(t.0 & 0xFFFFFFFF).to_u32(), (t.0 >> 32).to_u32(), (t.1 & 0xFFFFFFFF).to_u32(), (t.1 >> 32).to_u32(), 0, 0, 0, 0]), mut copy, 0)
+    let v = std.simd.u8x16.load(copy, 0)
+    let own = (1u64 << n) - 1
+    let odd = ((v < std.simd.u8x16.splat(32)) | (v >= std.simd.u8x16.splat(0xC2))).bitmask().to_u64() & own
+    let ends = (v == std.simd.u8x16.splat(32)).bitmask().to_u64() | (1u64 << n)
+    if odd | (ends & ((ends << 1) | 1)) == 0 {
+        let r = cn.scan(mut c.m, mut c.short, mut c.medium, mut c.tags, mut c.line, copy, ends, n, false)
+        if r == 0 { return classes }
+        if r == cn.AGAIN { cn.cut(mut c, copy, ends, classes); return c.out.view_of() }
+    }
+    cn.merge_other(mut c, classes)
+}
+
+/// The bytes of a list of 1 to 15, with zeros after them.
+@inline(always)
+@overflow(wrap)
+fn cn.tiny(b: [u8]) -> (u64, u64) {
+    let n = b.len()
+    let t = cn.few(b)
+    if n >= 8 { return (t.0, (t.1 >> 8) >> ((15 - n) * 8)) }
+    if n >= 4 { return (t.0 | (t.1 << ((n - 4) * 8)), 0) }
+    (b[0].to_u64() | (b[n / 2].to_u64() << (n / 2 * 8)) | (b[n - 1].to_u64() << ((n - 1) * 8)), 0)
+}
+
+/// Any white space, anywhere.
+@cold
+fn cn.merge_other(mut c: cn.Cache, classes: [u8]) -> [u8] {
+    c.m.grow()
+    c.out.clear()
+    cn.merge_copy(mut c.m, cn.TABLES, [], classes, false, mut c.out)
+    c.out.truncate(c.out.len() - 1)
+    c.out.view_of()
+}
+
+/// Merges the list `classes`, which has conflicts. `b` is the same text, with room to read; `first` as for `scan`.
+@inline(never)
+@overflow(wrap)
+fn cn.cut(mut c: cn.Cache, b: [u8], first: u64, classes: [u8]) {
+    c.stamp = c.stamp + 1
+    if c.marks.is_empty() { c.marks = std.Vec.filled<cn.Seen>(cn.MARKS, cn.Seen { stamp: 0, bits: 0 }) }
+    let stamp = c.stamp
+    let k = cn.scan(mut c.m, mut c.short, mut c.medium, mut c.tags, mut c.line, b, first, classes.len(), true)
+    let cuts: u64 = 0
+    while k > 0 {
+        k = k - 1
+        let info = c.m.infos[k]
+        let seen = c.marks[(info.at >> 6) & (cn.MARKS - 1)]
+        let bits = seen.bits & cn.if_zero(seen.stamp ^ stamp)
+        let gone = (bits >> (info.at & 63)) & 1
+        // Only classes that stay override others.
+        c.marks[(info.at >> 6) & (cn.MARKS - 1)] = cn.Seen { stamp, bits: bits | (info.mask & (gone - 1)) }
+        c.cuts[cuts] = c.m.classes[k]
+        cuts = cuts + gone
+    }
+    c.out.clear()
+    let at: u64 = 0
+    while cuts > 0 {
+        cuts = cuts - 1
+        c.out.push_bytes(classes[at..c.cuts[cuts] >> 32])
+        // The last class of a list always stays, so a space follows.
+        at = (c.cuts[cuts] & 0xFFFFFFFF) + 1
+    }
+    c.out.push_bytes(classes[at..])
+}
+
+@cold
+fn cn.forget_short(mut c: cn.Cache) {
+    for i in 0..c.short.len() { c.short[i].a = 0 }
+    for i in 0..c.medium.len() { c.medium[i].at = 0; c.tags[i] = 0 }
+    c.age = c.m.age
+}
+
+/// Loaded at `k`, moves 16 bytes down by k and puts zeros after them.
+const cn.SLIDE: [u8; 32] = {
+    let out = [128u8; 32]
+    for i in 0..16 { out[i] = i.to_u8() }
+    out
+}
+
+/// `scan` found something that needs the general path, or, when not `exact`, conflicts.
+const cn.UNSURE: u64 = 1u64 << 63
+const cn.AGAIN: u64 = 1u64 << 62
+
+/// Goes through the classes of `b[..size]`; `first` is as `first_ends` gives it. Hardly any list has conflicts, so
+/// the first time it only looks for them, and returns 0, or AGAIN, or UNSURE. When `exact`, it writes down all
+/// classes in `m` and returns how many there are.
+@inline(always)
+@overflow(wrap)
+fn cn.scan(mut m: cn.Merger, mut short_: Vec<cn.Short>, mut medium_: Vec<cn.Memo>, mut tags_: Vec<u8>, mut line: Vec<u8>, b: [u8], first: u64, size: u64, exact: bool) -> u64 {
+    if b.len() < 16 { return cn.UNSURE }
+    let short = short_.items.slice_mut(0, 1u64 << cn.SHORT_BITS)
+    let medium = medium_.items.slice_mut(0, 1u64 << cn.MEMO_BITS)
+    let tags = tags_.items.slice_mut(0, 1u64 << cn.MEMO_BITS)
+    // Kept in a register: the compiler would make it anew for each class.
+    let mul = cn.MULTIPLY.black_box()
+    let last = b.len() - 16
+    let count: u64 = 0
+    let clash: u64 = 0
+    let seen = [0u64; 16]
+    let from: u64 = 0
+    // `ends` covers the 64 bytes from `base` on.
+    let base: u64 = 0
+    let ends = first
+    loop {
+        while ends != 0 {
+            let end = base + ends.trailing_zeros()
+            ends = ends & (ends - 1)
+            let n = end - from
+            let info = cn.Info { at: 0, mask: 0 }
+            // Near the end of the text there are not 16 bytes to read: from the last 16, then.
+            let p = std.num.min(from, last)
+            let text = std.simd.u8x16.swizzle(std.simd.u8x16.load(b, p), std.simd.u8x16.load(cn.SLIDE, (from - p) & 15))
+            let known = false
+            if n <= 16 {
+                let words = std.simd.u8x16.to_array(text & std.simd.u8x16.load(cn.HEAD_MASK, 32 - n))
+                let a0 = std.bytes.load_u64_le(words, 0)
+                let a1 = std.bytes.load_u64_le(words, 8)
+                let e = short[((a0 ^ a1.rotate_right(29)) * mul) >> (64 - cn.SHORT_BITS)]
+                if e.a == a0 && e.b == a1 { info = cn.Info { at: e.at, mask: e.mask }; known = true }
+            } else if n <= 32 {
+                let words = std.simd.u8x16.to_array(text)
+                let a0 = std.bytes.load_u64_le(words, 0)
+                let a1 = std.bytes.load_u64_le(words, 8)
+                let a2 = cn.eight(b, from + 16, last + 8) & std.bytes.load_u64_le(cn.HEAD_MASK, 48 - n)
+                let a3 = cn.eight(b, from + 24, last + 8) & std.bytes.load_u64_le(cn.HEAD_MASK, 56 - n)
+                let h = (a0 ^ a1.rotate_right(29) ^ a2.rotate_right(23) ^ a3.rotate_right(41)) * mul
+                let k = h >> (64 - cn.MEMO_BITS)
+                if tags[k] == cn.tag_of(h) {
+                    let e = medium[k]
+                    if e.a == a0 && e.b == a1 && e.c == a2 && e.d == a3 { info = cn.Info { at: e.at, mask: e.mask }; known = true }
+                }
+            }
+            if !known { info = cn.find(mut m, mut short, mut medium, mut tags, mut line, b, from, end) }
+            if exact {
+                m.classes[count] = (from << 32) | end
+                m.infos[count] = info
+                count = count + 1
+            } else {
+                // A class that overrides one before it. Going forward, that takes no look at the order.
+                let bits = seen[info.at >> 60]
+                clash = clash | (bits & info.mask)
+                seen[info.at >> 60] = bits | (1u64 << (info.at & 63))
+            }
+            from = end + 1
+        }
+        if base + 64 > size { break }
+        base = base + 64
+        let rest = size - base
+        let t = cn.spaces(std.simd.u8x64.load(b, if rest >= 64 { base } else { size - 64 }))
+        ends = if rest >= 64 { t.0 } else { ((t.0 >> 1) >> (63 - rest)) | (1u64 << rest) }
+        if t.1 || ends & ((ends << 1) | (if from == base { 1 } else { 0 })) != 0 { return cn.UNSURE }
+    }
+    if exact { count } else if clash != 0 { cn.AGAIN } else { 0 }
+}
+
+/// Its place in `short`, by hash.
+@inline(always)
+@overflow(wrap)
+fn cn.short_place(a: u64, b: u64) -> u64 { ((a ^ b.rotate_right(29)) * cn.MULTIPLY) >> (64 - cn.SHORT_BITS) }
+
+/// Looks for a class in its second place, which it shares with the classes of the neighbor, and moves it to the first.
+@inline(always)
+fn cn.second(mut short: [cn.Short], a: u64, b: u64) -> (bool, cn.Info) {
+    let k = cn.short_place(a, b)
+    let f = short[k ^ 1]
+    if f.a != a || f.b != b { return (false, cn.Info { at: 0, mask: 0 }) }
+    short[k ^ 1] = short[k]
+    short[k] = f
+    (true, cn.Info { at: f.at, mask: f.mask })
+}
+
+/// Most new classes do not come back soon: they must not push out the ones that do.
+@inline(always)
+fn cn.remember(mut short: [cn.Short], a: u64, b: u64, info: cn.Info) {
+    let k = cn.short_place(a, b)
+    short[if short[k].a == 0 { k } else { k ^ 1 }] = cn.Short { a, b, at: info.at, mask: info.mask }
+}
+
+/// `find_text`, as the compiler should see it from `scan`: out of the way of the known classes, which keep the registers.
+@cold
+fn cn.find(mut m: cn.Merger, mut short: [cn.Short], mut medium: [cn.Memo], mut tags: [u8], mut line: Vec<u8>, b: [u8], from: u64, end: u64) -> cn.Info {
+    cn.find_text(mut m, mut short, mut medium, mut tags, mut line, b, from, end)
+}
+
+/// What a class means that is not in its first place, or has more than 32 bytes.
+@inline(never)
+@overflow(wrap)
+fn cn.find_text(mut m: cn.Merger, mut short: [cn.Short], mut medium: [cn.Memo], mut tags: [u8], mut line: Vec<u8>, b: [u8], from: u64, end: u64) -> cn.Info {
+    let n = end - from
+    if n > 64 { return cn.turn(cn.lookup_long(mut m, cn.TABLES, [], b, from, end)) }
+    let copy = line.items.slice_mut(0, 128)
+    if n > 32 {
+        let k = cn.find_long(m, b[from..end])
+        if k.1 { let e = m.long[k.0]; return cn.turn(cn.Info { at: e.head.at, mask: e.head.mask }) }
+        std.simd.u8x64.store(std.simd.u8x64.splat(0), mut copy, 32)
+        std.simd.u8x32.store(std.simd.u8x32.load(b, from), mut copy, 0)
+        std.simd.u8x32.store(std.simd.u8x32.load(b, end - 32), mut copy, n - 32)
+        let info = cn.fresh(mut m, mut short, mut medium, mut tags, line, n)
+        cn.keep_long(mut m, k.0, b[from..end], info)
+        return cn.turn(info)
+    }
+    let last = b.len() - 8
+    let k = cn.HEAD_MASK[32 - n..64 - n]
+    let a0 = cn.eight(b, from, last) & std.bytes.load_u64_le(k, 0)
+    let a1 = cn.eight(b, from + 8, last) & std.bytes.load_u64_le(k, 8)
+    let a2 = cn.eight(b, from + 16, last) & std.bytes.load_u64_le(k, 16)
+    let a3 = cn.eight(b, from + 24, last) & std.bytes.load_u64_le(k, 24)
+    let known = if n > 16 { cn.known_medium(mut medium, mut tags, a0, a1, a2, a3) } else { cn.second(mut short, a0, a1) }
+    if known.0 { return known.1 }
+    std.simd.u8x32.store(std.simd.u8x32.splat(0), mut copy, 32)
+    std.bytes.store_u64_le_slice(mut copy, 0, a0)
+    std.bytes.store_u64_le_slice(mut copy, 8, a1)
+    std.bytes.store_u64_le_slice(mut copy, 16, a2)
+    std.bytes.store_u64_le_slice(mut copy, 24, a3)
+    let info = cn.turn(cn.fresh(mut m, mut short, mut medium, mut tags, line, n))
+    if n > 16 { cn.remember_medium(mut medium, mut tags, a0, a1, a2, a3, info) } else { cn.remember(mut short, a0, a1, info) }
+    info
+}
+
+/// Info as `short` and `medium` have it. The top four bits of `at` are a place in the small table with which `scan`
+/// looks for conflicts: one for each word without variants, and eight for all others, which turn their bits by some
+/// amount. So two classes with different variants that share a place hardly ever look like a conflict.
+@inline(always)
+@overflow(wrap)
+fn cn.turn(i: cn.Info) -> cn.Info {
+    if i.at < 512 { return cn.Info { at: i.at | ((i.at >> 6) << 60), mask: i.mask } }
+    let h = (i.at >> 6) * cn.MULTIPLY
+    cn.Info { at: (((h >> 61) | 8) << 60) | (i.at & ~63u64) | ((i.at + (h >> 32)) & 63), mask: i.mask.rotate_left((h >> 32) & 63) }
+}
+
+@inline(always)
+@overflow(wrap)
+fn cn.turn_back(i: cn.Info) -> cn.Info {
+    let at = i.at & cn.AT_BITS
+    if at < 512 { return cn.Info { at, mask: i.mask } }
+    let h = (at >> 6) * cn.MULTIPLY
+    cn.Info { at: (at & ~63u64) | ((at - (h >> 32)) & 63), mask: i.mask.rotate_right((h >> 32) & 63) }
+}
+
+/// A few bits of a hash, never 0.
+@inline(always)
+fn cn.tag_of(h: u64) -> u8 { ((h >> 40) & 255).to_u8() | 1 }
+
+/// What the class `a`, `b`, `c`, `d` of 17 to 32 bytes means, if it is known. Two places, as in `short`.
+@inline(always)
+fn cn.known_medium(mut medium: [cn.Memo], mut tags: [u8], a: u64, b: u64, c: u64, d: u64) -> (bool, cn.Info) {
+    let h = cn.memo_hash(a, b, c, d)
+    let k = h >> (64 - cn.MEMO_BITS)
+    let tag = cn.tag_of(h)
+    if tags[k] == tag {
+        let e = medium[k]
+        if ((e.a ^ a) | (e.b ^ b) | (e.c ^ c) | (e.d ^ d)) == 0 { return (true, cn.Info { at: e.at, mask: e.mask }) }
+    }
+    if tags[k ^ 1] == tag {
+        let f = medium[k ^ 1]
+        if ((f.a ^ a) | (f.b ^ b) | (f.c ^ c) | (f.d ^ d)) == 0 {
+            medium[k ^ 1] = medium[k]
+            medium[k] = f
+            tags[k ^ 1] = tags[k]
+            tags[k] = tag
+            return (true, cn.Info { at: f.at, mask: f.mask })
+        }
+    }
+    (false, cn.Info { at: 0, mask: 0 })
+}
+
+@inline(always)
+fn cn.remember_medium(mut medium: [cn.Memo], mut tags: [u8], a: u64, b: u64, c: u64, d: u64, info: cn.Info) {
+    let h = cn.memo_hash(a, b, c, d)
+    let k = h >> (64 - cn.MEMO_BITS)
+    let place = if tags[k] == 0 { k } else { k ^ 1 }
+    medium[place] = cn.Memo { a, b, c, d, at: info.at, mask: info.mask }
+    tags[place] = cn.tag_of(h)
+}
+
+/// Parses the class `line[..n]`, of up to 64 bytes and with zeros after it. After its variants, the rest is often a
+/// known class.
+@inline(always)
+@overflow(wrap)
+fn cn.fresh(mut m: cn.Merger, mut short: [cn.Short], mut medium: [cn.Memo], mut tags: [u8], line: Vec<u8>, n: u64) -> cn.Info {
+    let k = cn.marks(line, 0, n)
+    let from = if k.ok { 64 - k.colons.leading_zeros() } else { 0 }
+    if from >= n || line[from] == '!' || line[n - 1] == '!' || from == 0 && !k.plain { return cn.parse_marked(mut m, cn.TABLES, [], line, 0, n, false, k) }
+    if from == 0 { return cn.name(cn.TABLES, line, 0, n) }
+    let context = cn.prefix_context(mut m, line, 0, from, false, k)
+    cn.within(mut m, context, cn.rest(mut m, mut short, mut medium, mut tags, line, from, n, k))
+}
+
+/// What the class `line[from..n]` means, which comes after variants. `k` are the marks of the line.
+@inline(always)
+@overflow(wrap)
+fn cn.rest(mut m: cn.Merger, mut short: [cn.Short], mut medium: [cn.Memo], mut tags: [u8], line: Vec<u8>, from: u64, n: u64, k: cn.Marks) -> cn.Info {
+    let size = n - from
+    let a = std.bytes.load_u64_le(line, from)
+    let b = std.bytes.load_u64_le(line, from + 8)
+    let c = std.bytes.load_u64_le(line, from + 16)
+    let d = std.bytes.load_u64_le(line, from + 24)
+    if size <= 16 {
+        let e = short[cn.short_place(a, b)]
+        if e.a == a && e.b == b { return cn.turn_back(cn.Info { at: e.at, mask: e.mask }) }
+    }
+    if size <= 32 {
+        let known = if size > 16 { cn.known_medium(mut medium, mut tags, a, b, c, d) } else { cn.second(mut short, a, b) }
+        if known.0 { return cn.turn_back(known.1) }
+    }
+    let info = if k.plain { cn.name(cn.TABLES, line, from, n) } else {
+        cn.parse_marked(mut m, cn.TABLES, [], line, from, n, false, cn.Marks { ok: true, plain: false, colons: 0, slashes: k.slashes >> from })
+    }
+    if size <= 16 { cn.remember(mut short, a, b, cn.turn(info)) } else if size <= 32 { cn.remember_medium(mut medium, mut tags, a, b, c, d, cn.turn(info)) }
+    info
+}
+
+@overflow(wrap)
+fn cn.source_text(c: cn.Cache, s: cn.Source) -> [u8] {
+    if s.text == 0 { return c.text(s.list) }
+    c.texts[s.text & 0xFFFFFFFF..(s.text & 0xFFFFFFFF) + (s.text >> 32)]
+}
+
+/// Merges `classes` and keeps the result for as long as the cache lives. The same text gives the same list.
+@overflow(wrap)
+pub fn cn.Cache.list(mut c: cn.Cache, classes: [u8]) -> cn.List {
+    let h = cn.list_hash(classes) >> 32
+    let k = h & (c.lists.len() - 1)
+    while c.lists[k] != 0 {
+        let s = c.sources[c.lists[k] & 0xFFFFFFFF]
+        if c.lists[k] >> 32 == h && std.bytes.eq(cn.source_text(c, s), classes) { return s.list }
+        k = (k + 1) & (c.lists.len() - 1)
+    }
+    let merged = c.merge(classes).to_vec()
+    if merged.is_empty() { return cn.NONE }
+    assert c.kept.len() + merged.len() < 1u64 << 32 && c.texts.len() + classes.len() < 1u64 << 32
+    let list = cn.List { at: (merged.len() << 32) | c.kept.len() }
+    c.kept.push_bytes(merged)
+    let text: u64 = 0
+    if !std.bytes.eq(merged, classes) {
+        text = (classes.len() << 32) | c.texts.len()
+        c.texts.push_bytes(classes)
+    }
+    c.lists[k] = (h << 32) | c.sources.len()
+    c.sources.push(cn.Source { list, text })
+    if c.sources.len() > c.lists.len() / 2 {
+        let old = std.Vec.filled<u64>(std.num.max(c.lists.len() * 2, cn.FEW), 0)
+        std.mem.swap(mut old, mut c.lists)
+        for e in old {
+            if e == 0 { continue }
+            let k = (e >> 32) & (c.lists.len() - 1)
+            while c.lists[k] != 0 { k = (k + 1) & (c.lists.len() - 1) }
+            c.lists[k] = e
+        }
+    }
+    list
+}
+
+/// The merged classes of `list`.
+@inline(always)
+@overflow(wrap)
+pub fn cn.Cache.text(c: cn.Cache, list: cn.List) -> [u8] { c.kept[list.at & 0xFFFFFFFF..(list.at & 0xFFFFFFFF) + (list.at >> 32)] }
+
+/// `a` and then `b`, merged. The first time it merges their text; after that it only looks up the pair.
+@inline(always)
+@overflow(wrap)
+pub fn cn.Cache.join(mut c: cn.Cache, a: cn.List, b: cn.List) -> cn.List {
+    let ab = cn.starts(a, b)
+    let k = cn.join_hash(ab, 0) >> (64 - cn.JOIN_BITS)
+    if k < c.twos.len() {
+        let e = c.twos[k]
+        if e.ab == ab { return e.all }
+    }
+    cn.join_late(mut c, a, b)
+}
+
+/// `a`, `b` and `c`, merged in this order, any of which may be `cn.NONE`. Also a single lookup.
+@inline(always)
+@overflow(wrap)
+pub fn cn.Cache.join3(mut cache: cn.Cache, a: cn.List, b: cn.List, c: cn.List) -> cn.List {
+    let ab = cn.starts(a, b)
+    let k = cn.join_hash(ab, c.at) >> (64 - cn.JOIN_BITS)
+    if k < cache.threes.len() {
+        let e = cache.threes[k]
+        if ((e.ab ^ ab) | (e.c ^ c.at)) == 0 { return e.all }
+    }
+    cn.join3_late(mut cache, a, b, c)
+}
+
+/// Any number of lists, merged in this order: one lookup for the first three, and for every two after them.
+pub fn cn.Cache.join_all(mut c: cn.Cache, lists: [cn.List]) -> cn.List {
+    let n = lists.len()
+    if n == 0 { return cn.NONE }
+    let all = lists[0]
+    let i: u64 = 1
+    while i + 1 < n { all = c.join3(all, lists[i], lists[i + 1]); i = i + 2 }
+    if i < n { c.join(all, lists[i]) } else { all }
+}
+
+@inline(always)
+fn cn.starts(a: cn.List, b: cn.List) -> u64 { (a.at << 32) | (b.at & 0xFFFFFFFF) }
+
+/// Its top bits are the place in `twos` and `threes`, the bits from 32 up the one in `more`.
+@inline(always)
+@overflow(wrap)
+fn cn.join_hash(ab: u64, c: u64) -> u64 { (ab ^ (c << 20)) * 0x9E3779B97F4A7C15 }
+
+/// Finds a join that is not in `twos`, or makes it.
+@cold
+fn cn.join_late(mut c: cn.Cache, a: cn.List, b: cn.List) -> cn.List {
+    let ab = cn.starts(a, b)
+    let e = c.more[cn.find_more(c.more, ab, 0)]
+    if e.ab != ab { return cn.join_new(mut c, a, b, cn.NONE, false) }
+    if cn.moves_up(mut c) { cn.put_first(mut c, e, false) }
+    e.all
+}
+
+/// `join_late` for three.
+@cold
+fn cn.join3_late(mut cache: cn.Cache, a: cn.List, b: cn.List, c: cn.List) -> cn.List {
+    let ab = cn.starts(a, b)
+    let e = cache.more[cn.find_more(cache.more, ab, c.at)]
+    if e.ab != ab || e.c != c.at { return cn.join_new(mut cache, a, b, c, true) }
+    if cn.moves_up(mut cache) { cn.put_first(mut cache, e, true) }
+    e.all
+}
+
+/// Whether a join from `more` gets a place in `twos` or `threes`, at the cost of the one that has it. Rarely: two that
+/// take turns must not push each other out, but one that is no longer used has to go some day.
+@inline(always)
+@overflow(wrap)
+fn cn.moves_up(mut c: cn.Cache) -> bool {
+    c.late = c.late + 1
+    c.late & 1023 == 0
+}
+
+/// Merges the texts of the parts, which have not been joined before.
+@inline(never)
+fn cn.join_new(mut cache: cn.Cache, a: cn.List, b: cn.List, c: cn.List, three: bool) -> cn.List {
+    let text: Vec<u8> = []
+    for part in [a, b, c] {
+        if part.at == 0 { continue }
+        if !text.is_empty() { text.push(' ') }
+        // The last one that does not start after it.
+        let i: u64 = 0
+        let end = cache.sources.len()
+        while end - i > 1 {
+            let mid = (i + end) / 2
+            if cache.sources[mid].list.at & 0xFFFFFFFF > part.at & 0xFFFFFFFF { end = mid } else { i = mid }
+        }
+        text.push_bytes(cn.source_text(cache, cache.sources[i]))
+    }
+    let e = cn.Three { ab: cn.starts(a, b), c: c.at, all: cache.list(text), spare: 0 }
+    let old = cn.first_at(mut cache, cn.join_hash(e.ab, e.c) >> (64 - cn.JOIN_BITS), three)
+    if old.ab | old.c != 0 { cn.add_more(mut cache, e) } else { cn.put_first(mut cache, e, three) }
+    e.all
+}
+
+/// What is at `k` in `twos` or `threes`, which are made here, when they are first needed.
+fn cn.first_at(mut c: cn.Cache, k: u64, three: bool) -> cn.Three {
+    if three {
+        if c.threes.is_empty() { c.threes = std.Vec.filled<cn.Three>(cn.JOINS, cn.NO_JOIN) }
+        return c.threes[k]
+    }
+    if c.twos.is_empty() { c.twos = std.Vec.filled<cn.Two>(cn.JOINS, cn.Two { ab: 0, all: cn.NONE }) }
+    cn.Three { ab: c.twos[k].ab, c: 0, all: c.twos[k].all, spare: 0 }
+}
+
+/// Gives a join its place in `twos` or `threes`. The one that was there goes to `more`.
+@inline(never)
+fn cn.put_first(mut c: cn.Cache, e: cn.Three, three: bool) {
+    let k = cn.join_hash(e.ab, e.c) >> (64 - cn.JOIN_BITS)
+    let old = cn.first_at(mut c, k, three)
+    if old.ab | old.c != 0 { cn.add_more(mut c, old) }
+    if three { c.threes[k] = e } else { c.twos[k] = cn.Two { ab: e.ab, all: e.all } }
+}
+
+/// Where a join is in `more`, or the free place for it.
+@inline(always)
+@overflow(wrap)
+fn cn.find_more(more: Vec<cn.Three>, ab: u64, c: u64) -> u64 {
+    let k = (cn.join_hash(ab, c) >> 32) & (more.len() - 1)
+    while ((more[k].ab ^ ab) | (more[k].c ^ c)) != 0 && more[k].ab | more[k].c != 0 { k = (k + 1) & (more.len() - 1) }
+    k
+}
+
+@inline(never)
+fn cn.add_more(mut c: cn.Cache, e: cn.Three) {
+    let k = cn.find_more(c.more, e.ab, e.c)
+    if c.more[k].ab | c.more[k].c != 0 { return }
+    c.more[k] = e
+    c.more_count = c.more_count + 1
+    if c.more_count <= c.more.len() / 4 { return }
+    let old = std.Vec.filled<cn.Three>(std.num.max(c.more.len() * 2, cn.FEW), cn.NO_JOIN)
+    std.mem.swap(mut old, mut c.more)
+    for e in old {
+        if e.ab | e.c == 0 { continue }
+        let k = cn.find_more(c.more, e.ab, e.c)
+        c.more[k] = e
+    }
+}

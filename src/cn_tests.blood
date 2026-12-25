@@ -82,3 +82,485 @@ test "keeps classes that are only variants" {
         }
     }
 }
+
+test "a cache matches tailwind-merge, the first time and from memory" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read_text("testdata/cases.tsv")?
+        let c = cn.Cache.new()
+        // Half of the time a list that came once is not noted: four rounds see all paths.
+        for _ in 0..4 {
+            for line in data.lines() {
+                let tab = line.find("\t")?
+                assert std.bytes.eq(c.merge(line[..tab]), line[tab + 1..])
+            }
+        }
+        for line in data.lines() {
+            let tab = line.find("\t")?
+            let l = c.list(line[..tab])
+            assert std.bytes.eq(c.text(l), line[tab + 1..])
+            assert c.list(line[..tab]).at == l.at
+        }
+    }
+}
+
+test "joining lists is merging their text" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read_text("testdata/cases.tsv")?
+        let c = cn.Cache.new()
+        let before = ""
+        let count: u64 = 0
+        for line in data.lines() {
+            count = count + 1
+            if count > 1000 { break }
+            let now = line[..line.find("\t")?].clone()
+            let a = c.list(before)
+            let b = c.list(now)
+            for _ in 0..2 { assert std.bytes.eq(c.text(c.join(a, b)), cn.merge("${before} ${now}")) }
+            before = now
+        }
+    }
+}
+
+test "joins with nothing, in a row, and with classes that were dropped" {
+    let c = cn.Cache.new()
+    let base = c.list("px-2 p-4 flex")
+    let more = c.list("p-1 hidden")
+    assert std.bytes.eq(c.text(base), "p-4 flex")
+    assert std.bytes.eq(c.text(c.join(base, cn.NONE)), "p-4 flex")
+    assert std.bytes.eq(c.text(c.join(cn.NONE, base)), "p-4 flex")
+    assert std.bytes.eq(c.text(c.join(base, more)), "p-1 hidden")
+    assert std.bytes.eq(c.text(c.join(c.join(base, more), c.list("m-1 block"))), "p-1 m-1 block")
+    assert c.text(c.join(cn.NONE, cn.NONE)).is_empty()
+    assert c.list("  ").at == cn.NONE.at
+}
+
+test "a cache takes any text" {
+    let c = cn.Cache.new()
+    let long = ""
+    for _ in 0..990 { long.push("p-1 ") }
+    let longer = "${long}${long}"
+    for _ in 0..4 {
+        assert c.merge("").is_empty()
+        assert c.merge(" \n\t ").is_empty()
+        assert std.bytes.eq(c.merge("p-1"), "p-1")
+        assert std.bytes.eq(c.merge(" p-1  p-2\tm-1\u{a0}flex "), "p-2 m-1 flex")
+        assert std.bytes.eq(c.merge(":p-1 p-2"), "p-2")
+        assert std.bytes.eq(c.merge("[a:b] [c:d] [a:e]"), "[c:d] [a:e]")
+        assert std.bytes.eq(c.merge("[&:is([x=y])]:p-1 [&:is([x=y])]:p-2 é"), "[&:is([x=y])]:p-2 é")
+        assert std.bytes.eq(c.merge(long), "p-1")
+        assert std.bytes.eq(c.merge(longer), "p-1")
+    }
+}
+
+/// Each kind of class has a place of its own in memory: by length, and with variants or not.
+test "a cache remembers long classes, properties and a zero byte" {
+    let long = "x".repeat(70)
+    let lists: Vec<str> = [
+        "[mask-type:luminance] [mask-type:alpha]", "hover:[mask-type:luminance] [mask-type:alpha]", "hover:[a:b] focus:[a:c] hover:[a:d]!"
+        "w-[calc(100%-var(--sidebar-width))] w-1", "md:w-[calc(100%-var(--sidebar-width))] w-1 md:w-2", "md:w-[\"\\\"]:\"] md:w-2 md:w-[(]"
+        "bg-[url(/{long})] bg-none", "md:bg-[url(/{long})] bg-none", "md:bg-[url(/{long})] md:bg-none", "{long}{long}{long}{long} p-1 p-2"
+        "w-[calc(100%-1rem)] w-1", "w-[calc(100%-1rem)]\0 w-1", "w-[calc(100%-1rem)] w-1 "
+    ]
+    let c = cn.Cache.new()
+    for _ in 0..4 {
+        for l in lists {
+            // Different text each time, so that the classes are remembered, not the list.
+            let more = "a{c.stamp} {l}"
+            assert std.bytes.eq(c.merge(more), cn.merge(more))
+        }
+    }
+}
+
+test "a cache stays right when its memory is full" {
+    let c = cn.Cache.new()
+    // More lists than it stores, more classes than it remembers, more variants than it numbers.
+    for _ in 0..5 {
+        for i in 0..40000 {
+            assert std.bytes.eq(c.merge("w-1 w-${i}"), "w-${i}")
+            if i < 10000 { assert std.bytes.eq(c.merge("x${i}:p-1 p-2 x${i}:p-${i}"), "p-2 x${i}:p-${i}") }
+        }
+    }
+    let a = c.list("p-1")
+    for _ in 0..2 {
+        for i in 0..40000 { assert std.bytes.eq(c.text(c.join(a, c.list("p-${i}"))), "p-${i}") }
+    }
+}
+
+test "a cache tells apart texts that differ in one byte" {
+    let c = cn.Cache.new()
+    for n in 1..140 {
+        for at in 0..n {
+            let text: Vec<u8> = [if i == at { 'b' } else { 'a' } for i in 0..n]
+            for _ in 0..4 { assert std.bytes.eq(c.merge(text), text) }
+        }
+        // Again, now that the others are there too.
+        for at in 0..n {
+            let text: Vec<u8> = [if i == at { 'b' } else { 'a' } for i in 0..n]
+            assert std.bytes.eq(c.merge(text), text)
+        }
+    }
+}
+
+test "joining three lists is merging their text, whichever of them is nothing" {
+    let c = cn.Cache.new()
+    let texts = ["", "px-2 p-4 flex", "p-1 hidden md:p-3", "m-1 block px-7", " p-2  p-3\n", "not-a-class [a:b] [a:c]"]
+    for _ in 0..2 {
+        for x in texts {
+            for y in texts {
+                for z in texts {
+                    let l = c.list(x)
+                    let m = if y == "" { cn.NONE } else { c.list(y) }
+                    let n = c.list(z)
+                    let want = cn.merge("$x $y $z")
+                    let all = c.join3(l, m, n)
+                    assert std.bytes.eq(c.text(all), want)
+                    // The same text is the same list, however it came about.
+                    assert std.bytes.eq(c.text(c.join(c.join(l, m), n)), want)
+                    assert std.bytes.eq(c.text(c.join(l, c.join(m, n))), want)
+                    assert c.join3(all, cn.NONE, cn.NONE).at == all.at && c.join3(cn.NONE, all, cn.NONE).at == all.at && c.join3(cn.NONE, cn.NONE, all).at == all.at
+                    assert c.join(all, cn.NONE).at == all.at && c.join(cn.NONE, all).at == all.at
+                    assert c.join3(l, m, cn.NONE).at == c.join(l, m).at && c.join3(l, cn.NONE, m).at == c.join(l, m).at && c.join3(cn.NONE, l, m).at == c.join(l, m).at
+                }
+            }
+        }
+    }
+}
+
+test "joining any number of lists is merging their text" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read_text("testdata/cases.tsv")?
+        let c = cn.Cache.new()
+        assert c.join_all([]).at == cn.NONE.at
+        let lists: Vec<cn.List> = []
+        let text = ""
+        let count: u64 = 0
+        for line in data.lines() {
+            count = count + 1
+            if count > 1400 { break }
+            let now = line[..line.find("\t")?].clone()
+            lists.push(c.list(now))
+            if count % 3 == 0 { lists.push(cn.NONE) }
+            text = "$text $now"
+            for _ in 0..2 { assert std.bytes.eq(c.text(c.join_all(lists)), cn.merge(text)) }
+            if lists.len() >= count % 8 { lists.clear(); text = "" }
+        }
+    }
+}
+
+test "joins stay right when there are more than the first tables hold" {
+    let c = cn.Cache.new()
+    let sides = [c.list("p-${i} x${i}") for i in 0..300]
+    let last = [cn.NONE, c.list("p-1 flex"), c.list("block")]
+    let first: Vec<cn.List> = []
+    for round in 0..2 {
+        let at: u64 = 0
+        for i in 0..300 {
+            for j in 0..300 {
+                let k = (i + j) % 3
+                let two = c.join(sides[i], sides[j])
+                let three = c.join3(sides[i], sides[j], last[k])
+                if round == 0 {
+                    let kept = "x${i} "
+                    assert std.bytes.eq(c.text(two), "${kept}p-${j} x${j}")
+                    assert std.bytes.eq(c.text(three), if k == 0 { "${kept}p-${j} x${j}" } else if k == 1 { "${kept}x${j} p-1 flex" } else { "${kept}p-${j} x${j} block" })
+                    first.push(two)
+                    first.push(three)
+                } else {
+                    assert first[at].at == two.at && first[at + 1].at == three.at
+                }
+                at = at + 2
+            }
+        }
+    }
+}
+
+test "a join of two is found again as one of three" {
+    let c = cn.Cache.new()
+    let sides = [c.list("p-${i} x${i}") for i in 0..300]
+    let twos = [[c.join(a, b) for b in sides] for a in sides]
+    for i in 0..300 {
+        for j in 0..300 { assert c.join3(sides[i], sides[j], cn.NONE).at == twos[i][j].at }
+    }
+}
+
+/// A list for each `i`. It has conflicts when `i` is odd, and is 17 to 197 bytes long; many have the same length.
+fn cn.nth_list(i: u64) -> (str, str) {
+    let kept = "w-[${10000 + i}px] flex"
+    for k in 0..(i * 7) % 13 { kept.push(" x${k}-aaaaaaaaaa") }
+    (if i % 2 == 1 { "w-1 ${kept}" } else { kept.clone() }, move kept)
+}
+
+fn cn.assert_merged(mut c: cn.Cache, list: (str, str)) { assert std.bytes.eq(c.merge(list.0), list.1) }
+
+test "a cache stays right when the order of the lists changes" {
+    let c = cn.Cache.new()
+    let lists = [cn.nth_list(i) for i in 0..600]
+    for round in 0..12 {
+        // The same order, backwards, with steps, with a list left out, two that take turns, one over and over.
+        for _ in 0..6 { for i in 0..600 { cn.assert_merged(mut c, lists[i]) } }
+        for i in 0..600 { cn.assert_merged(mut c, lists[599 - i]) }
+        for i in 0..600 { cn.assert_merged(mut c, lists[(i * (2 * round + 7)) % 600]) }
+        for i in 0..600 { if i % 50 != round { cn.assert_merged(mut c, lists[i]) } }
+        for i in 0..200 { cn.assert_merged(mut c, lists[i % 2 * 3 + round]) }
+        for i in 0..200 { cn.assert_merged(mut c, lists[[round, 5, round, 9][i % 4]]) }
+        for _ in 0..200 { cn.assert_merged(mut c, lists[round]) }
+        assert c.merge("").is_empty()
+    }
+    // No order at all, for long enough that the cache stops guessing, and then the same order again.
+    let x: u64 = 1
+    for _ in 0..30000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        cn.assert_merged(mut c, lists[(x >> 8) % 600])
+    }
+    for _ in 0..30 { for i in 0..600 { cn.assert_merged(mut c, lists[i]) } }
+    // By now it knows the order: no wrong guesses.
+    let left = c.left
+    for i in 0..600 { cn.assert_merged(mut c, lists[i]) }
+    assert c.left == left
+}
+
+test "a cache does not trust a guess of the right length" {
+    let c = cn.Cache.new()
+    for n in [1u64, 3, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 192, 193, 500] {
+        let base: Vec<u8> = ['a' for _ in 0..n]
+        // After "flex block", the cache expects `base`, but gets a text with one other byte.
+        for at in 0..n {
+            let other: Vec<u8> = [if i == at { 'b' } else { 'a' } for i in 0..n]
+            for _ in 0..3 {
+                for _ in 0..3 {
+                    assert std.bytes.eq(c.merge("flex block"), "block")
+                    assert std.bytes.eq(c.merge(base), base)
+                }
+                assert std.bytes.eq(c.merge("flex block"), "block")
+                assert std.bytes.eq(c.merge(other), other)
+            }
+        }
+    }
+}
+
+test "a cache that starts over forgets what it expected" {
+    let c = cn.Cache.new()
+    let starts: u64 = 0
+    let used: u64 = 0
+    // In every round 40 new lists come twice or more among 200 that keep their order, until there was no
+    // place for more; and it starts over a few times in between. The texts are of many lengths, so the new ones start at other places than the old.
+    for round in 0..700 {
+        for _ in 0..4 {
+            for i in 0..240 {
+                if round % 200 == 199 && i == 77 {
+                    cn.start_over(mut c)
+                    for k in 0..cn.CALLS { assert c.order.view()[k] == 0 }
+                    starts = starts + 1
+                    used = c.used
+                }
+                let l = cn.nth_list(if i < 200 { i } else { 1000 + round * 40 + i })
+                cn.assert_merged(mut c, l)
+                if c.used < used {
+                    starts = starts + 1
+                    for k in 0..cn.CALLS { assert c.order.view()[k] == 0 }
+                }
+                used = c.used
+            }
+        }
+    }
+    assert starts >= 3
+}
+
+/// Merges the parts in a cache and checks the result: that of `cn.merge` for their text.
+fn cn.assert_joined(mut c: cn.Cache, parts: [[u8]]) {
+    let text = std.bytes.Bytes.new()
+    for p in parts {
+        if p.is_empty() { continue }
+        if text.len() > 0 { text.push_byte(' ') }
+        text.push_bytes(p)
+    }
+    let want = cn.merge(text.to_str() ?? "")
+    assert std.bytes.eq(c.cn(parts), want)
+    if parts.len() == 1 { assert std.bytes.eq(c.cn([parts[0]]), want) }
+    if parts.len() == 2 { assert std.bytes.eq(c.cn([parts[0], parts[1]]), want) }
+    if parts.len() == 3 { assert std.bytes.eq(c.cn([parts[0], parts[1], parts[2]]), want) }
+}
+
+test "a cache merges parts as if they were one text, whichever of them are empty" {
+    let c = cn.Cache.new()
+    let long = "w-1 ".repeat(40)
+    let texts = [
+        "", "px-2 p-4 flex", "p-1", "x", "hidden md:p-3 m-1 block px-7", " p-2  p-3\n", "\tp-5 ", " ", "[a:b] [a:c] é"
+        "inline-flex items-center justify-center rounded-md text-sm font-medium", "h-[123456789012345678901234567890px] h-2 ${long}", long
+    ]
+    for _ in 0..5 {
+        cn.assert_joined(mut c, [])
+        for x in texts {
+            cn.assert_joined(mut c, [x])
+            for y in texts {
+                cn.assert_joined(mut c, [x, y])
+                for z in texts {
+                    cn.assert_joined(mut c, [x, y, z])
+                    cn.assert_joined(mut c, [z, x, "", y, x])
+                }
+            }
+        }
+    }
+}
+
+test "a cache takes the same text in any parts" {
+    let c = cn.Cache.new()
+    let text = "flex p-1 hover:p-2 m-1 p-[3px]  hidden \t m-2 text-sm"
+    let want = "hover:p-2 p-[3px] hidden m-2 text-sm"
+    for _ in 0..6 {
+        assert std.bytes.eq(c.merge(text), want)
+        for i in 0..text.len() {
+            if text.byte(i) != ' ' { continue }
+            let head: view str = text[..i]
+            let tail: view str = text[i + 1..]
+            assert std.bytes.eq(c.cn([head, tail]), want)
+            assert std.bytes.eq(c.cn(["", head, tail]), want)
+            assert std.bytes.eq(c.cn([head, "", tail]), want)
+            assert std.bytes.eq(c.cn([head, tail, ""]), want)
+            for k in 0..tail.len() {
+                if tail.byte(k) == ' ' { assert std.bytes.eq(c.cn([head, tail[..k], tail[k + 1..]]), want) }
+            }
+        }
+    }
+    // Nearly the same: cut in the middle of a class, where the text has no space.
+    for _ in 0..6 {
+        assert std.bytes.eq(c.cn(["flex p-1", "p-22"]), "flex p-22")
+        assert std.bytes.eq(c.cn(["flex p-1 p", "22"]), "flex p-1 p 22")
+        assert std.bytes.eq(c.cn(["flex p-1 ", "p-2"]), "flex p-2")
+        assert std.bytes.eq(c.cn(["flex p-1", "", "p-22"]), "flex p-22")
+    }
+}
+
+test "a cache does not trust a guess for parts of the right lengths" {
+    let c = cn.Cache.new()
+    let sizes = [1u64, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 95, 96, 97, 127, 128, 129, 160, 161, 200, 300]
+    for n in sizes {
+        let base: Vec<u8> = ['a' for _ in 0..n]
+        for at in 0..n {
+            let other: Vec<u8> = [if i == at { 'b' } else { 'a' } for i in 0..n]
+            // After "flex block", the cache expects `base` in one place, but gets a text with one other byte.
+            for place in 0..3 {
+                for _ in 0..3 {
+                    for _ in 0..2 {
+                        assert std.bytes.eq(c.cn(["flex", "block"]), "block")
+                        let r = c.cn([if place == 0 { base } else { "x y" }, if place == 1 { base } else { "" }, if place == 2 { base } else { "z" }])
+                        assert std.bytes.eq(r, cn.around(place, base))
+                    }
+                    assert std.bytes.eq(c.cn(["flex", "block"]), "block")
+                    let r = c.cn([if place == 0 { other } else { "x y" }, if place == 1 { other } else { "" }, if place == 2 { other } else { "z" }])
+                    assert std.bytes.eq(r, cn.around(place, other))
+                }
+            }
+        }
+    }
+}
+
+/// "x y", nothing and "z", but `text` in one of the three places.
+fn cn.around(place: u64, text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if place == 0 { out.push_bytes(text) } else { out.push_bytes("x y") }
+    if place == 1 { out.push(' '); out.push_bytes(text) }
+    out.push(' ')
+    if place == 2 { out.push_bytes(text) } else { out.push_bytes("z") }
+    out
+}
+
+test "a cache sees a missing space between parts" {
+    let c = cn.Cache.new()
+    for n in [1u64, 5, 20, 70, 130] {
+        let a = "a".repeat(n)
+        // After "flex block", the cache expects a text as long as the parts, but with a "b" where two of them meet.
+        for text in ["${a}b$a $a", "$a ${a}b$a", "${a}b$a $a $a", "$a ${a}b$a $a", "$a $a ${a}b$a"] {
+            for _ in 0..5 {
+                for _ in 0..3 {
+                    assert std.bytes.eq(c.cn(["flex", "block"]), "block")
+                    assert std.bytes.eq(c.merge(text), text)
+                }
+                assert std.bytes.eq(c.cn(["flex", "block"]), "block")
+                if text.len() == 3 * n + 2 { assert std.bytes.eq(c.cn([a, a, a]), "$a $a $a") } else { assert std.bytes.eq(c.cn([a, a, a, a]), "$a $a $a $a") }
+            }
+        }
+    }
+}
+
+test "a cache soon has room for many lists that come back, and does not grow for new ones" {
+    let c = cn.Cache.new()
+    for i in 0..30000 { cn.assert_merged(mut c, cn.nth_list(i)) }
+    assert c.places == cn.FEW_RECENT
+    for _ in 0..4 { for i in 30000..50000 { cn.assert_merged(mut c, cn.nth_list(i)) } }
+    assert c.places == cn.RECENT && c.count >= 18000
+}
+
+test "a cache takes parts of any length" {
+    let c = cn.Cache.new()
+    // Together around the longest list that is remembered, and far over it.
+    for n in [1900u64, 1994, 1995, 1996, 1997, 1998, 1999, 2000, 4000, 9000] {
+        let a = "a".repeat(n)
+        for _ in 0..5 {
+            assert std.bytes.eq(c.cn([a, "p-1", a]), "$a p-1 $a")
+            assert std.bytes.eq(c.cn(["p-1", a, "p-2"]), "$a p-2")
+            assert std.bytes.eq(c.cn([a, a]), "$a $a")
+            assert std.bytes.eq(c.cn(["p-1", "", a, "p-3"]), "$a p-3")
+        }
+    }
+}
+
+test "a cache of parts stays right when the order changes and when it starts over" {
+    let c = cn.Cache.new()
+    let starts: u64 = 0
+    let used: u64 = 0
+    let x: u64 = 1
+    for round in 0..280 {
+        for turn in 0..4 {
+            for i in 0..240 {
+                // 200 calls that stay, now and then in no order, and 40 that are new in every round.
+                x = (x * 1103515245 + 12345) % 2147483648
+                if round % 70 == 69 && i == 77 { cn.start_over(mut c) }
+                let l = cn.nth_list(if i >= 200 { 1000 + round * 40 + i } else if round % 7 == 6 { (x >> 8) % 200 } else { i })
+                let last = if (i + turn) % 3 == 0 { "" } else { "h-1 flex" }
+                let r = c.cn(["w-1 h-2", l.0, last])
+                if last == "" { assert std.bytes.eq(r, "h-2 ${l.1}") } else { assert std.bytes.eq(r, cn.merge("${l.1} h-1 flex")) }
+                if c.used < used { starts = starts + 1 }
+                used = c.used
+            }
+        }
+    }
+    assert starts >= 2
+}
+
+test "a shadow whose second length is a zero before a dot" {
+    assert cn.merge("shadow-[1px_0.] shadow-lg") == "shadow-lg"
+    assert cn.merge("shadow-[0_0.x] shadow-red-500") == "shadow-[0_0.x] shadow-red-500"
+    assert cn.merge("shadow-[1._0] shadow-lg") == "shadow-[1._0] shadow-lg"
+}
+
+test "a number too big for JavaScript is not an integer" {
+    for big in ["9".repeat(309), "0x${"f".repeat(256)}", "0o${"7".repeat(342)}", "0b${"1".repeat(1024)}", "1e309"] {
+        assert cn.merge("z-$big z-1") == "z-$big z-1"
+    }
+    for fits in ["9".repeat(308), "${"0".repeat(400)}5", "0x${"f".repeat(255)}", "0XaB", "0o17", "0b11", "+5", "-5", "5.", "15e1"] {
+        assert cn.merge("z-$fits z-1") == "z-1"
+    }
+    assert cn.merge("z-Infinity z-1.5 z-15e-1 z-1") == "z-Infinity z-1.5 z-15e-1 z-1"
+}
+
+/// Finishes at once: the time must not grow with the square of the number of variants.
+test "a class with very many variants" {
+    for n in [2u64, 64, 65, 66, 200000] {
+        let up = ""
+        let down = ""
+        for i in 0..n { up.push("v${i}:"); down.push("v${n - 1 - i}:") }
+        assert cn.merge("${up}p-1 ${down}p-2") == "${down}p-2"
+        assert cn.merge("${up}before:${up}p-1 ${down}before:${down}p-2 before:${up}${down}p-3") == "${down}before:${down}p-2 before:${up}${down}p-3"
+    }
+}
+
+test "a custom rule for any class also takes the empty class after variants" {
+    let t = cn.compile("any <any>\nx x-<num>\n", "x any\n", "", "any")
+    let m = cn.Merger.new()
+    for l in [("a hover:b hover: ! b!", "a hover: b!"), ("hover: b ! hover:x-1", "b ! hover:x-1"), ("- hover:- hover:", "- hover:")] {
+        let out = std.bytes.Bytes.new()
+        m.merge_with(t, l.0, mut out)
+        assert out.to_str()? == l.1
+    }
+}

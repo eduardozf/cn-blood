@@ -88,15 +88,15 @@ fn cn.is_num(v: [u8]) -> bool {
 }
 
 fn cn.is_int(v: [u8]) -> bool {
-    if v.len() > 0 && cn.digits(v, 0) == v.len() { return true }
+    // With more digits it may be too big for JavaScript, which then has Infinity.
+    if v.len() > 0 && v.len() < 309 && cn.digits(v, 0) == v.len() { return true }
     if !cn.is_num(v) { return false }
-    let plain = true
-    for c in v {
-        if c == 'y' { return false } // Infinity
-        if c == '.' || (c | 32) == 'e' { plain = false }
-    }
-    if plain || v.len() > 1 && (v[1] | 32) == 'x' { return true }
-    let x = cn.loose_f64(v)
+    let x: f64 = 0.0
+    let k = if v.len() > 1 { v[1] | 32 } else { 0 }
+    if k == 'x' || k == 'o' || k == 'b' {
+        let base = if k == 'x' { 16.0 } else if k == 'o' { 8.0 } else { 2.0 }
+        for c in v[2..] { x = x * base + (if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 }).to_f64() }
+    } else { x = cn.loose_f64(v) }
     x - x == 0.0 && x.floor() == x
 }
 
@@ -242,7 +242,7 @@ fn cn.shadow_part(v: [u8], from: u64) -> u64 {
     let i = if from < v.len() && v[from] == '-' { from + 1 } else { from }
     let a = cn.digits(v, i)
     let end = a
-    if a < v.len() && v[a] == '.' { end = cn.digits(v, a + 1); if end == a + 1 { return 0 } }
+    if a + 1 < v.len() && v[a] == '.' && cn.digit(v[a + 1]) { end = cn.digits(v, a + 1) }
     if end == i { return 0 }
     let u = end
     while u < v.len() && v[u] >= 'a' && v[u] <= 'z' { u = u + 1 }
@@ -336,20 +336,22 @@ pub const cn.CAN_PASS: [u64; 7] = [0x60, 0x70, 0x7F, 0x7F, 0x7FD20, 0x7F80220, 0
 /// Checks that every value of the kind passes.
 pub const cn.ALWAYS_PASSES: [u64; 7] = [0x60, 0x60, 0x60, 0x66, 0x120, 0x220, 0x60]
 
-/// Kind of the value `v`.
+/// Kind of the value `b[at..end]`. `b` must have 8 more bytes.
 @inline(always)
 @overflow(wrap)
-fn cn.kind(v: [u8]) -> u64 {
-    let n = v.len()
+fn cn.kind(b: [u8], at: u64, end: u64) -> u64 {
+    let n = end - at
     if n == 0 { return 0 }
-    let c = v[0]
+    let c = b[at]
     if c >= 'a' && c <= 'z' { return if n == 2 { 1 } else { 0 } }
     if cn.digit(c) {
         if n > 8 { return 2 }
-        for d in v { if !cn.digit(d) { return 2 } }
-        return 3
+        // All eight at once, with a digit in the place of each byte after the value.
+        let x = (std.bytes.load_u64_le(b, at) | ~cn.CLASS_MASK[n + 8]) & (0x3030303030303030 | cn.CLASS_MASK[n + 8])
+        let odd = (x ^ 0x3030303030303030) | (((x & 0x0F0F0F0F0F0F0F0F) + 0x0606060606060606) & 0x3030303030303030)
+        return if odd & 0xF0F0F0F0F0F0F0F0 == 0 { 3 } else { 2 }
     }
-    let shape = cn.shape(v)
+    let shape = cn.shape(b[at..end])
     if shape != 0 { return shape + 3 }
     if c == '+' || c == '-' || c == '.' || c == 'I' { return 2 }
     if c == '@' { 6 } else if n == 2 { 1 } else { 0 }
